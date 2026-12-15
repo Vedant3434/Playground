@@ -26,9 +26,10 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: |
-            stock-bot/paper.csv
-            stock-bot/reports/picks_log.csv
-            stock-bot/reports/paper_equity.csv
+            stock-bot/paper_trades.csv
+            stock-bot/reports/trades_log.csv
+            stock-bot/reports/core_log.csv
+            stock-bot/reports/paper_trades_equity.csv
           key: stock-bot-state-${{ github.run_id }}
           restore-keys: stock-bot-state-
 
@@ -53,9 +54,10 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: |
-            stock-bot/paper.csv
-            stock-bot/reports/picks_log.csv
-            stock-bot/reports/paper_equity.csv
+            stock-bot/paper_trades.csv
+            stock-bot/reports/trades_log.csv
+            stock-bot/reports/core_log.csv
+            stock-bot/reports/paper_trades_equity.csv
           key: stock-bot-state-${{ github.run_id }}
 
       - uses: actions/upload-artifact@v7

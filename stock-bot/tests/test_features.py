@@ -11,7 +11,7 @@ from nsebot.dashboard import build
 from nsebot.portfolio import Portfolio, xirr
 from nsebot.screener import Pick
 
-from test_nsebot import make_ohlcv
+from test_nsebot import _funds, make_breakout, make_ohlcv, steady_bench
 
 TRADEBOOK = """symbol,isin,trade_date,exchange,segment,series,trade_type,auction,quantity,price,trade_id,order_id,order_execution_time
 INFY,INE009A01021,2025-01-10,NSE,EQ,EQ,buy,false,6,1500,1,O1,2025-01-10T10:00:00
@@ -26,10 +26,7 @@ WIPRO,INE075A01022,2026-03-02,NSE,EQ,EQ,sell,false,10,300,7,O6,2026-03-02T10:00:
 
 @pytest.fixture
 def cfg():
-    c = load_config("nope.toml")
-    c["scan"]["rsi_max"] = 100
-    c["scan"]["max_ext_above_50dma"] = 1.0
-    return c
+    return load_config("nope.toml")
 
 
 def test_tradebook_import_merges_fills_and_is_idempotent(tmp_path):
@@ -153,7 +150,8 @@ def test_sip_backfill_and_mf_in_holdings(tmp_path, cfg):
                                       "Close": navs, "Volume": 0})}
     h = pf.holdings({"MF122639": float(navs.iloc[-1])}, {"MF122639": "Mutual Fund"})
     assert h["invested"].iloc[0] == pytest.approx(35000, rel=1e-3)
-    assert pf.alerts(hist, {"MF122639": "Mutual Fund"}, cfg) == []  # no weight alerts on funds
+    alerts = pf.alerts(hist, {"MF122639": "Mutual Fund"}, cfg, today=dt.date(2025, 12, 15))
+    assert all(a.startswith("TAX MF122639") for a in alerts)  # no weight/stop alerts on funds
     assert pf.xirr(float(h["value"].sum()), today=dt.date(2026, 12, 15)) > 0
 
 
@@ -181,20 +179,18 @@ def test_paper_exits_and_entries(tmp_path):
     assert row["equity"] == row["cash"]
 
 
-def test_backtest_with_exits_and_members(cfg):
-    sectors = {f"UP{i}": f"S{i}" for i in range(6)}
+def test_backtest_members(cfg):
+    sectors = {f"UP{i}": f"S{i}" for i in range(10)}
     hist = {s: make_ohlcv(0.0012, seed=i) for i, s in enumerate(sectors)}
-    bench = make_ohlcv(0.0004, seed=999, vol=0.008, start=20000)
-    late = str(bench.index[400].date())
-    members = [("UP0", pd.Timestamp("2000-01-01"), pd.Timestamp.max),
-               ("UP1", pd.Timestamp(late), pd.Timestamp.max),
-               ("GONE", pd.Timestamp("2000-01-01"), pd.Timestamp(late))]
-    res = backtest(hist, sectors, bench, cfg, hold_days=40, members=members)
-    first = res["periods"]["picks"].iloc[0]
-    assert "UP1" not in first and "UP2" not in first   # not members yet / never members
+    hist["A"], hist["B"] = make_breakout(seed=21, ago=80), make_breakout(seed=31, ago=80)
+    bench = steady_bench()
+    members = [("A", pd.Timestamp("2000-01-01"), pd.Timestamp.max),
+               ("GONE", pd.Timestamp("2000-01-01"), pd.Timestamp("2025-01-01"))]
+    members += [(s, pd.Timestamp("2000-01-01"), pd.Timestamp.max) for s in sectors]
+    res = backtest(hist, bench, cfg, members=members)
+    assert set(res["trades"]["symbol"]) == {"A"}          # B was never an index member
     assert res["missing_members"] == ["GONE"]
-    assert res["trade_stats"]["trades"] > 0
-    assert set(res["trades"]["exit"].str.split(" ").str[0]) <= {"stop", "target", "time"}
+    assert backtest(hist, bench, cfg)["stats"]["trades"] == 2
 
 
 def test_dashboard_html():
@@ -216,15 +212,16 @@ def test_dashboard_html():
 def test_cli_new_commands(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "config.toml").write_text(
-        "[scan]\nrsi_max = 100\nmax_ext_above_50dma = 1.0\n"
         "[news]\nenabled = false\n[events]\nenabled = false\n"
         "[market]\nvix = false\nfii_dii = false\n")
-    sectors = {f"UP{i}": f"S{i}" for i in range(6)} | {"INFY": "IT"}
+    sectors = {f"UP{i}": f"S{i}" for i in range(10)} | {"INFY": "IT", "BRK": "Auto"}
     allh = {s: make_ohlcv(0.0012, seed=i) for i, s in enumerate(sectors)}
-    allh["^NSEI"] = make_ohlcv(0.0004, seed=999, vol=0.008, start=20000)
+    allh["BRK"] = make_breakout()
+    allh["^NSEI"] = steady_bench()
     monkeypatch.setattr(cli, "load_universe", lambda name: dict(sectors))
     monkeypatch.setattr(data, "fetch_history",
                         lambda syms, period="2y", use_cache=True: {s: allh[s] for s in syms if s in allh})
+    monkeypatch.setattr(data, "fetch_fundamentals", _funds(set(sectors)))
     navs = pd.Series(50.0, index=pd.bdate_range("2025-01-01", "2026-12-15"))
     monkeypatch.setattr(funds, "nav_history", lambda code: ("Test Fund Direct Growth", navs))
 
@@ -239,12 +236,17 @@ def test_cli_new_commands(tmp_path, monkeypatch, capsys):
     assert "MF122639" in out and "XIRR" in out and "Test Fund" in out
     assert cli.main(["daily"]) == 0
     out = capsys.readouterr().out
-    assert "PAPER TRADING" in out and "BOUGHT" in out and "YOUR PORTFOLIO" in out
+    assert "PAPER TRADES" in out and "BOUGHT BRK" in out and "YOUR PORTFOLIO" in out
+    paper_pf = Portfolio("paper_trades.csv")
+    assert paper_pf.kind("BRK") == "trade"
     assert cli.main(["paper", "show"]) == 0
+    assert cli.main(["core"]) == 0
+    assert "LONG-TERM" in capsys.readouterr().out
     assert cli.main(["dashboard"]) == 0
-    assert (tmp_path / "reports" / "dashboard.html").exists()
-    assert cli.main(["backtest", "--years", "1", "--hold", "40"]) == 0
-    assert "trades:" in capsys.readouterr().out
+    html = (tmp_path / "reports" / "dashboard.html").read_text()
+    assert "BRK (trade)" in html and "(core)" in html
+    assert cli.main(["backtest", "--years", "1"]) == 0
+    assert "No trades met the rules" in capsys.readouterr().out  # only today's breakout
 
 
 def _holdings_xlsx(path, as_on, equity, funds):

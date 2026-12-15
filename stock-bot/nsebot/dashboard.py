@@ -187,7 +187,7 @@ def build(holdings: pd.DataFrame, xirr: float | None, equity: pd.DataFrame,
                     line_chart(e, [("Paper account", "Paper", "--series-1"),
                                    ("Nifty 50", "Nifty", "--series-2")]))
     if not picks.empty:
-        closed = picks[picks.outcome != "open"]
+        closed = picks[picks.outcome.isin(["target", "stopped"])]
         tiles.append(tile("Past picks", f"{len(picks)}",
                           f"avg {_pct(picks.ret.mean())}, "
                           f"{(closed.outcome == 'target').mean():.0%} of closed hit target"

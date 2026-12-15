@@ -63,7 +63,7 @@ def run(pf: Portfolio, picks: list[Pick], histories: dict[str, pd.DataFrame],
             log.append(f"skip {p.symbol}: not enough paper cash (₹{avail:,.0f})")
             continue
         pf.add("BUY", p.symbol, qty, p.close, date=today, fees=qty * p.close * COST_RATE,
-               stop=p.stop, target=p.target, note="paper", save=False)
+               stop=p.stop, target=p.target, note="paper", save=False, kind="trade")
         log.append(f"BOUGHT {p.symbol} {qty} @ {p.close:,.2f} (stop {p.stop:,.2f}, "
                    f"target {p.target:,.2f})")
     pf.save()

@@ -13,13 +13,15 @@ import pandas as pd
 from . import data
 from .config import load_config
 from .portfolio import Portfolio, is_mf
-from .report import evaluate_picks, format_holdings, format_picks, inr, log_picks
-from .screener import market_regime, run_scan
+from .report import (evaluate_picks, finish, format_core, format_header, format_holdings,
+                     format_trades, inr, log_picks)
+from .screener import market_regime, run_trade_scan
 from .universe import BENCHMARK, load_universe
 
 REPORTS = Path("reports")
-PICKS_LOG = REPORTS / "picks_log.csv"
-PAPER_EQUITY = REPORTS / "paper_equity.csv"
+TRADES_LOG = REPORTS / "trades_log.csv"
+CORE_LOG = REPORTS / "core_log.csv"
+PAPER_EQUITY = REPORTS / "paper_trades_equity.csv"
 
 
 def _date(s: str | None) -> dt.date | None:
@@ -36,25 +38,33 @@ def _paper(cfg) -> Portfolio:
 
 # ---------------- scanning ----------------
 
-def run_daily_scan(cfg) -> dict:
-    """Everything the daily screen needs: picks enriched with events and news."""
+def load_market(cfg) -> dict:
+    """Prices for the universe, the Nifty and India VIX, plus the market summary."""
     from .market import VIX, fii_dii, flows_line, vix_line
 
-    sectors = load_universe(cfg["scan"]["universe"])
+    sectors = load_universe(cfg["universe"])
     extra = [BENCHMARK] + ([VIX] if cfg["market"]["vix"] else [])
     hist = data.fetch_history(list(sectors) + extra, period="2y")
     bench = hist.pop(BENCHMARK, None)
     vix = hist.pop(VIX, None)
     bclose = bench["Close"] if bench is not None else None
-    picks, table = run_scan(hist, sectors, bclose, cfg, fundamentals_fn=data.fetch_fundamentals)
+    vix_last = float(vix["Close"].dropna().iloc[-1]) if vix is not None and len(vix) else None
+    flows = flows_line(fii_dii()) if cfg["market"]["fii_dii"] else None
+    return {"sectors": sectors, "hist": hist, "bench": bclose, "vix": vix_last,
+            "regime": market_regime(bclose, [vix_line(vix), flows])}
 
+
+def _enrich(picks: list, cfg) -> None:
+    """Add event warnings and news to picks (trades or core ideas)."""
     syms = [p.symbol for p in picks]
-    if picks and cfg["events"]["enabled"]:
+    if not syms:
+        return
+    if cfg["events"]["enabled"]:
         from .events import corporate_events, event_warnings, fo_ban_list
         ev, banned = corporate_events(syms), fo_ban_list()
         for p in picks:
             p.warnings += event_warnings(p.symbol, ev, banned, cfg["events"]["days"])
-    if picks and cfg["news"]["enabled"]:
+    if cfg["news"]["enabled"]:
         from .news import news_for
         news = news_for(syms, use_claude=cfg["news"]["claude"])
         for p in picks:
@@ -67,14 +77,51 @@ def run_daily_scan(cfg) -> dict:
                 p.news.append("no notable headlines in the last 7 days")
             p.warnings += [f"bad-news keyword: {t}" for t in n["flags"][:2]]
 
-    flows = flows_line(fii_dii()) if cfg["market"]["fii_dii"] else None
-    regime = market_regime(bclose, [vix_line(vix), flows])
-    text = format_picks(picks, regime, len(hist), len(table))
+
+def run_trades(m: dict, cfg) -> dict:
+    picks, info = run_trade_scan(m["hist"], m["sectors"], m["bench"], cfg, vix=m["vix"])
+    _enrich(picks, cfg)
+    log_picks(picks, TRADES_LOG)
+    return {"picks": picks, "info": info, "text": format_trades(picks, info)}
+
+
+class _FundCache:
+    """Fetch each stock's fundamentals at most once per run."""
+    def __init__(self):
+        self.data: dict[str, dict] = {}
+
+    def __call__(self, symbols: list[str]) -> dict[str, dict]:
+        need = [s for s in symbols if s not in self.data]
+        if need:
+            self.data.update(data.fetch_fundamentals(need))
+        return {s: self.data[s] for s in symbols if s in self.data}
+
+
+def core_due(cfg, today: dt.date | None = None) -> bool:
+    """True on the first run of the week, on or after the configured weekday."""
+    today = today or dt.date.today()
+    if today.weekday() < cfg["core"]["weekday"]:
+        return False
+    if CORE_LOG.exists():
+        week = today.isocalendar()[:2]
+        for r in csv.DictReader(CORE_LOG.open()):
+            if dt.date.fromisoformat(r["date"]).isocalendar()[:2] == week:
+                return False
+    return True
+
+
+def run_core(m: dict, cfg, funds: _FundCache) -> dict:
+    from .longterm import run_core_scan
+    picks, info = run_core_scan(m["hist"], m["sectors"], cfg, funds)
+    _enrich(picks, cfg)
+    if picks:
+        log_picks(picks, CORE_LOG)
+    return {"picks": picks, "info": info, "text": format_core(picks, info)}
+
+
+def _save_report(name: str, text: str) -> None:
     REPORTS.mkdir(exist_ok=True)
-    (REPORTS / f"scan_{dt.date.today()}.txt").write_text(text)
-    table.round(4).to_csv(REPORTS / f"scan_{dt.date.today()}_all.csv")
-    log_picks(picks, PICKS_LOG)
-    return {"picks": picks, "table": table, "hist": hist, "bench": bclose, "text": text}
+    (REPORTS / f"{name}_{dt.date.today()}.txt").write_text(text)
 
 
 def _notify(text: str) -> None:
@@ -82,18 +129,30 @@ def _notify(text: str) -> None:
     send_telegram(text)
 
 
-def cmd_scan(args, cfg):
-    if args.top:
-        cfg["scan"]["top_n"] = args.top
-    if args.universe:
-        cfg["scan"]["universe"] = args.universe
-    if args.fundamentals:
-        cfg["scan"]["fundamentals"] = True
-    if args.no_news:
+def _apply_scan_flags(args, cfg) -> None:
+    if getattr(args, "universe", None):
+        cfg["universe"] = args.universe
+    if getattr(args, "no_news", False):
         cfg["news"]["enabled"] = False
-    if args.no_events:
+    if getattr(args, "no_events", False):
         cfg["events"]["enabled"] = False
-    text = run_daily_scan(cfg)["text"]
+
+
+def cmd_trades(args, cfg):
+    _apply_scan_flags(args, cfg)
+    m = load_market(cfg)
+    text = finish(format_header(m["regime"]) + "\n\n" + run_trades(m, cfg)["text"])
+    _save_report("trades", text)
+    print(text)
+    if args.notify:
+        _notify(text)
+
+
+def cmd_core(args, cfg):
+    _apply_scan_flags(args, cfg)
+    m = load_market(cfg)
+    text = finish(format_header(m["regime"]) + "\n\n" + run_core(m, cfg, _FundCache())["text"])
+    _save_report("core", text)
     print(text)
     if args.notify:
         _notify(text)
@@ -104,7 +163,7 @@ def cmd_scan(args, cfg):
 def _sectors(cfg) -> dict[str, str]:
     """Sector names for holdings: the Nifty 500 list covers most stocks people own."""
     sectors = load_universe("builtin")
-    for name in ("nifty500", cfg["scan"]["universe"]):
+    for name in ("nifty500", cfg["universe"]):
         sectors.update(load_universe(name))
     return sectors
 
@@ -112,7 +171,7 @@ def _sectors(cfg) -> dict[str, str]:
 def _histories(symbols: list[str]) -> dict[str, pd.DataFrame]:
     from .funds import latest_navs
     stocks = [s for s in symbols if not is_mf(s)]
-    hist = data.fetch_history(stocks, period="1y") if stocks else {}
+    hist = data.fetch_history(stocks, period="2y") if stocks else {}
     funds = [s for s in symbols if is_mf(s)]
     if funds:
         hist.update(latest_navs(funds))
@@ -128,19 +187,19 @@ def _fund_names(pf: Portfolio) -> dict[str, str]:
     return names
 
 
-def portfolio_view(pf: Portfolio, cfg) -> tuple[pd.DataFrame, dict, list[str]]:
+def portfolio_view(pf: Portfolio, cfg, fundamentals=None) -> tuple[pd.DataFrame, dict, list[str]]:
     syms = pf.symbols()
     hist = _histories(syms) if syms else {}
     sectors = _sectors(cfg)
     sectors.update({s: "Mutual Fund" for s in syms if is_mf(s)})
     prices = {s: float(h["Close"].iloc[-1]) for s, h in hist.items() if len(h)}
     holdings = pf.holdings(prices, sectors)
-    alerts = pf.alerts(hist, sectors, cfg) if hist else []
+    alerts = pf.alerts(hist, sectors, cfg, fundamentals=fundamentals) if hist else []
     return holdings, hist, alerts
 
 
-def _portfolio_text(pf, cfg) -> str:
-    holdings, _, alerts = portfolio_view(pf, cfg)
+def _portfolio_text(pf, cfg, fundamentals=None) -> str:
+    holdings, _, alerts = portfolio_view(pf, cfg, fundamentals)
     names = _fund_names(pf)
     text = format_holdings(holdings)
     if not holdings.empty:
@@ -161,9 +220,18 @@ def cmd_trade(args, cfg):
     pf = _portfolio(args)
     pf.add(args.command, args.symbol, args.qty, args.price, date=_date(args.date),
            fees=args.fees, stop=getattr(args, "stop", None),
-           target=getattr(args, "target", None), note=args.note)
+           target=getattr(args, "target", None), note=args.note,
+           kind=getattr(args, "kind", None))
     print(f"Recorded {args.command.upper()} {args.qty:g} {args.symbol.upper()} @ {args.price} "
           f"in {pf.path}")
+
+
+def cmd_tag(args, cfg):
+    pf = _portfolio(args)
+    pf.set_kind(args.symbol, args.kind)
+    print(f"{args.symbol.upper()} is now a {args.kind} holding"
+          + (" (stop, target and trailing-stop alerts)" if args.kind == "trade"
+             else " (long-term checks: trend, quality, tax timing)"))
 
 
 def cmd_levels(args, cfg):
@@ -191,19 +259,39 @@ def cmd_tax(args, cfg):
           "equity funds; before cess/surcharge - verify with a CA)")
 
 
+def picks_history() -> pd.DataFrame:
+    """Every logged trade and core idea, with how it has done since."""
+    logs = {kind: list(csv.DictReader(path.open()))
+            for kind, path in (("trade", TRADES_LOG), ("core", CORE_LOG)) if path.exists()}
+    syms = sorted({r["symbol"] for rows in logs.values() for r in rows})
+    if not syms:
+        return pd.DataFrame()
+    hist = data.fetch_history(syms, period="2y")
+    parts = []
+    for kind, rows in logs.items():
+        df = evaluate_picks(rows, hist)
+        if not df.empty:
+            parts.append(df.assign(type=kind))
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+
 def cmd_track(args, cfg):
-    if not PICKS_LOG.exists():
-        print("No picks logged yet. Run `scan` first.")
-        return
-    rows = list(csv.DictReader(PICKS_LOG.open()))
-    df = evaluate_picks(rows, data.fetch_history(sorted({r["symbol"] for r in rows}), period="2y"))
+    df = picks_history()
     if df.empty:
-        print("No price data for logged picks.")
+        print("No trades or core ideas logged yet. They're recorded by `daily`, `trades` and `core`.")
         return
-    print(df.to_string(index=False, formatters={"ret": "{:+.1%}".format}))
-    print(f"\n{len(df)} picks | avg return {df['ret'].mean():+.1%} | "
-          f"hit target {(df.outcome == 'target').mean():.0%} | "
-          f"stopped {(df.outcome == 'stopped').mean():.0%}")
+    for kind, label in (("trade", "Short-term trades"), ("core", "Long-term ideas")):
+        part = df[df["type"] == kind]
+        if part.empty:
+            continue
+        print(f"\n{label}")
+        print(part.drop(columns="type").to_string(index=False,
+                                                  formatters={"ret": "{:+.1%}".format}))
+        line = f"{len(part)} picks | avg return {part['ret'].mean():+.1%}"
+        if kind == "trade":
+            line += (f" | hit target {(part.outcome == 'target').mean():.0%} | "
+                     f"stopped {(part.outcome == 'stopped').mean():.0%}")
+        print(line)
 
 
 # ---------------- Zerodha ----------------
@@ -324,18 +412,20 @@ def cmd_mf(args, cfg):
 
 # ---------------- paper trading ----------------
 
-def _paper_step(cfg, scan) -> str:
+def _paper_step(cfg, m: dict, picks: list) -> str:
+    """Paper-trade the short-term trades only (core ideas are long-term, not simulated)."""
     from .paper import record_equity, run
     pf, capital = _paper(cfg), cfg["paper"]["capital"]
-    hist = dict(scan["hist"])
+    hist = dict(m["hist"])
     missing = [s for s in pf.symbols() if s not in hist]
     if missing:
         hist.update(data.fetch_history(missing, period="1y"))
-    log = run(pf, scan["picks"], hist, capital)
-    bench = scan["bench"]
+    log = run(pf, picks, hist, capital)
+    bench = m["bench"]
     row = record_equity(pf, hist, capital, None if bench is None else float(bench.iloc[-1]),
                         PAPER_EQUITY)
-    return ("PAPER TRADING\n" + ("\n".join(f"- {x}" for x in log) or "- no changes") +
+    return ("PAPER TRADES (short-term trades only)\n" +
+            ("\n".join(f"- {x}" for x in log) or "- no changes") +
             f"\nPaper account ₹{row['equity']:,.0f} (cash ₹{row['cash']:,.0f}, "
             f"{row['equity'] / capital - 1:+.1%} since start)")
 
@@ -343,7 +433,8 @@ def _paper_step(cfg, scan) -> str:
 def cmd_paper(args, cfg):
     if args.paper_cmd == "run":
         cfg["news"]["enabled"] = cfg["events"]["enabled"] = False
-        print(_paper_step(cfg, run_daily_scan(cfg)))
+        m = load_market(cfg)
+        print(_paper_step(cfg, m, run_trades(m, cfg)["picks"]))
     elif args.paper_cmd == "show":
         print(_portfolio_text(_paper(cfg), cfg))
         if PAPER_EQUITY.exists():
@@ -360,11 +451,10 @@ def cmd_dashboard(args, cfg):
     holdings, _, _ = portfolio_view(pf, cfg)
     x = pf.xirr(float(holdings["value"].sum())) if not holdings.empty else None
     equity = pd.read_csv(PAPER_EQUITY) if PAPER_EQUITY.exists() else pd.DataFrame()
-    picks = pd.DataFrame()
-    if PICKS_LOG.exists():
-        rows = list(csv.DictReader(PICKS_LOG.open()))
-        picks = evaluate_picks(rows, data.fetch_history(sorted({r["symbol"] for r in rows}),
-                                                        period="2y"))
+    picks = picks_history()
+    if not picks.empty:
+        picks["symbol"] = [f"{s} ({t})" for s, t in zip(picks["symbol"], picks["type"])]
+        picks = picks.drop(columns="type")
     REPORTS.mkdir(exist_ok=True)
     out = REPORTS / "dashboard.html"
     out.write_text(build(holdings, x, equity, picks, cfg["paper"]["capital"]), encoding="utf-8")
@@ -373,26 +463,29 @@ def cmd_dashboard(args, cfg):
 
 def cmd_backtest(args, cfg):
     from .backtest import backtest, load_members
+    from .market import VIX
     members = load_members(args.members) if args.members else None
-    sectors = load_universe(cfg["scan"]["universe"])
+    sectors = load_universe(cfg["universe"])
     syms = set(sectors) | ({s for s, _, _ in members} if members else set())
-    hist = data.fetch_history(sorted(syms) + [BENCHMARK], period=f"{args.years + 1}y")
+    hist = data.fetch_history(sorted(syms) + [BENCHMARK, VIX], period=f"{args.years + 2}y")
     bench = hist.pop(BENCHMARK)
-    res = backtest(hist, sectors, bench, cfg, hold_days=args.hold,
-                   exits=not args.no_exits, members=members)
-    if res["periods"].empty:
-        print("Not enough history to backtest.")
+    vix = hist.pop(VIX, None)
+    vix = vix["Close"] if vix is not None and cfg["market"]["vix"] else None
+    cutoff = bench.index[-1] - pd.DateOffset(years=args.years)
+    res = backtest(hist, bench, cfg, members=members, vix=vix, start=cutoff)
+    st = res["stats"]
+    if not st.get("trades"):
+        print("No trades met the rules in this period (the trade rules are strict by design).")
         return
-    print(res["periods"].to_string(index=False, formatters={
-        "strategy": "{:+.1%}".format, "nifty": "{:+.1%}".format}))
-    for k in ("strategy", "nifty"):
-        s = res[k]
-        print(f"{k:>9}: total {s['total']:+.1%}  CAGR {s['cagr']:+.1%}  "
-              f"max drawdown {s['max_dd']:.1%}  winning periods {s['win_rate']:.0%}")
-    if ts := res["trade_stats"]:
-        print(f"   trades: {ts['trades']}, {ts['win_rate']:.0%} winners, avg win "
-              f"{ts['avg_win']:+.1%}, avg loss {ts['avg_loss']:+.1%}, exits {ts['exits']}")
-    print(f"Beat Nifty in {res['beat_nifty']:.0%} of periods.")
+    print(res["trades"].tail(20).to_string(index=False))
+    print(f"\nShort-term trade rules, {st['start']} to {st['end']}:")
+    print(f"  {st['trades']} trades (~{st['per_year']:.1f}/year), {st['win_rate']:.0%} winners, "
+          f"avg {st['avg_r']:+.2f}R (win {st['avg_win_r']:+.2f}R, loss {st['avg_loss_r']:+.2f}R), "
+          f"held {st['avg_days']:.0f} days on average")
+    print(f"  exits: {st['exits']}")
+    print(f"  account: total {st['total']:+.1%}, CAGR {st['cagr']:+.1%}, "
+          f"max drawdown {st['max_dd']:.1%}  |  Nifty: total {st['nifty_total']:+.1%}, "
+          f"CAGR {st['nifty_cagr']:+.1%}")
     if members:
         if res["missing_members"]:
             print(f"No price data for {len(res['missing_members'])} past members (likely "
@@ -400,17 +493,30 @@ def cmd_backtest(args, cfg):
     else:
         print("Uses current index members (survivorship bias: optimistic). "
               "Pass --members for historical membership.")
+    print("Long-term core ideas aren't backtested: that needs historical fundamentals.")
 
 
 def cmd_daily(args, cfg):
-    """Scan + paper trading + portfolio review in one message; for a scheduler."""
-    scan = run_daily_scan(cfg)
-    text = scan["text"]
+    """Market mood, trades, weekly core ideas, paper trades and portfolio in one message."""
+    m = load_market(cfg)
+    parts = [format_header(m["regime"])]
+    trades = run_trades(m, cfg)
+    parts.append(trades["text"])
+    funds = None
+    if core_due(cfg):
+        funds = _FundCache()
+        parts.append(run_core(m, cfg, funds)["text"])
     if cfg["paper"]["enabled"]:
-        text += "\n\n" + _paper_step(cfg, scan)
+        parts.append(_paper_step(cfg, m, trades["picks"]))
     pf = _portfolio(args)
     if pf.trades:
-        text += "\n\nYOUR PORTFOLIO\n" + _portfolio_text(pf, cfg)
+        fund_data = None
+        if funds is not None:
+            stocks = [s for s in pf.symbols() if not is_mf(s) and pf.kind(s) == "core"]
+            fund_data = funds(stocks) if stocks else {}
+        parts.append("YOUR PORTFOLIO\n" + _portfolio_text(pf, cfg, fund_data))
+    text = finish("\n\n".join(parts))
+    _save_report("daily", text)
     print(text)
     if args.notify:
         _notify(text)
@@ -424,14 +530,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--portfolio", help="trade log CSV (default $NSEBOT_PORTFOLIO or portfolio.csv)")
     sub = p.add_subparsers(dest="command", required=True)
 
-    s = sub.add_parser("scan", help="find today's top stock ideas")
-    s.add_argument("--top", type=int)
-    s.add_argument("--universe", help="nifty50|nifty100|nifty200|nifty500|midcap150|builtin|file:x.csv")
-    s.add_argument("--fundamentals", action="store_true", help="also filter on PE/ROE/debt")
-    s.add_argument("--no-news", action="store_true")
-    s.add_argument("--no-events", action="store_true")
-    s.add_argument("--notify", action="store_true", help="send to Telegram")
-    s.set_defaults(fn=cmd_scan)
+    for name, aliases, hlp, fn in (
+            ("trades", ["scan"], "strict short-term breakout trades (0-2 a day)", cmd_trades),
+            ("core", [], "long-term core ideas (quality, growth, value, momentum)", cmd_core)):
+        s = sub.add_parser(name, aliases=aliases, help=hlp)
+        s.add_argument("--universe",
+                       help="nifty50|nifty100|nifty200|nifty500|midcap150|builtin|file:x.csv")
+        s.add_argument("--no-news", action="store_true")
+        s.add_argument("--no-events", action="store_true")
+        s.add_argument("--notify", action="store_true", help="send to Telegram")
+        s.set_defaults(fn=fn)
 
     for side in ("buy", "sell"):
         t = sub.add_parser(side, help=f"record a stock {side}")
@@ -444,7 +552,14 @@ def build_parser() -> argparse.ArgumentParser:
         if side == "buy":
             t.add_argument("--stop", type=float)
             t.add_argument("--target", type=float)
+            t.add_argument("--kind", choices=("core", "trade"), default="core",
+                           help="core = long-term holding, trade = short-term (default core)")
         t.set_defaults(fn=cmd_trade)
+
+    tg = sub.add_parser("tag", help="mark a holding as core (long-term) or trade (short-term)")
+    tg.add_argument("symbol")
+    tg.add_argument("kind", choices=("core", "trade"))
+    tg.set_defaults(fn=cmd_tag)
 
     lv = sub.add_parser("levels", help="set stop-loss/target on a holding")
     lv.add_argument("symbol")
@@ -458,7 +573,7 @@ def build_parser() -> argparse.ArgumentParser:
     tx.add_argument("--fy", type=int, help="FY start year, e.g. 2026 for FY2026-27")
     tx.set_defaults(fn=cmd_tax)
 
-    sub.add_parser("track", help="how past picks have done").set_defaults(fn=cmd_track)
+    sub.add_parser("track", help="how past trades and core ideas have done").set_defaults(fn=cmd_track)
 
     iz = sub.add_parser("import-zerodha",
                         help="import a Zerodha tradebook (.csv) or holdings statement (.xlsx)")
@@ -507,7 +622,7 @@ def build_parser() -> argparse.ArgumentParser:
     mp.add_argument("--to", dest="end", help="last date to record (default today)")
     m.set_defaults(fn=cmd_mf)
 
-    pp = sub.add_parser("paper", help="paper-trade the daily picks")
+    pp = sub.add_parser("paper", help="paper-trade the short-term trades")
     psub = pp.add_subparsers(dest="paper_cmd", required=True)
     psub.add_parser("run")
     psub.add_parser("show")
@@ -515,14 +630,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("dashboard", help="write reports/dashboard.html").set_defaults(fn=cmd_dashboard)
 
-    b = sub.add_parser("backtest", help="test the screener on past data")
-    b.add_argument("--years", type=int, default=3)
-    b.add_argument("--hold", type=int, default=20, help="holding period, trading days")
-    b.add_argument("--no-exits", action="store_true", help="ignore stops/targets")
+    b = sub.add_parser("backtest", help="test the short-term trade rules on past data")
+    b.add_argument("--years", type=int, default=5)
     b.add_argument("--members", help="CSV of past index members: symbol,from,to")
     b.set_defaults(fn=cmd_backtest)
 
-    d = sub.add_parser("daily", help="scan + paper trade + portfolio review")
+    d = sub.add_parser("daily", help="mood + trades + weekly core ideas + portfolio")
     d.add_argument("--notify", action="store_true")
     d.set_defaults(fn=cmd_daily)
     return p

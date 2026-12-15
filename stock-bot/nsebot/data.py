@@ -70,6 +70,9 @@ def fetch_fundamentals(symbols: list[str]) -> dict[str, dict]:
             "pe": info.get("trailingPE"),
             "roe": info.get("returnOnEquity"),
             "de": info.get("debtToEquity"),  # Yahoo reports this in percent
+            "earnings_growth": info.get("earningsGrowth"),   # latest quarter, year on year
+            "revenue_growth": info.get("revenueGrowth"),
+            "margin": info.get("profitMargins"),
             "mcap_cr": (info.get("marketCap") or 0) / 1e7,
         }
     return out

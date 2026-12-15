@@ -1,18 +1,25 @@
-# stock-bot: NSE daily screener + portfolio manager
+# stock-bot: NSE long-term ideas, selective trades and a portfolio manager
 
-Every trading day it scans the Nifty 100 (or any NSE index or your own watchlist),
-picks **5 stocks** in healthy uptrends, and gives each one an entry price, a stop-loss,
-a target, a position size, upcoming-event warnings and a news check. It also:
+Built for **long-term investing first**, with short-term trades only when a setup is unusually strong.
+After each trading day it sends one message:
 
-- keeps your portfolio, including **mutual funds and SIPs**, with P&L, **XIRR**, alerts and capital-gains tax estimates
-- imports your **Zerodha tradebook**, or syncs holdings through **Kite Connect**
-- **paper-trades** the picks so you can see how they would have done
-- shows the **market mood**: Nifty trend, India VIX and FII/DII flows
-- builds an HTML **dashboard** and runs a **backtest** with stop/target exits
+1. **Market mood**: the Nifty trend, India VIX and FII/DII flows
+2. **Short-term trades**: 0–2 strict breakout setups, and only when the market allows. Most days there are none.
+3. **Long-term ideas** (weekly, on the first run from Monday): up to 5 quality businesses in sound uptrends,
+   each with a **buy zone** instead of a tight stop
+4. **Your portfolio**: long-term checks on core holdings, and stop/target alerts on trades
+
+It also:
+
+- keeps your portfolio, including **mutual funds and SIPs**, with P&L, **XIRR** and capital-gains tax estimates
+- tags each holding **core** (long-term) or **trade** (short-term) and watches each kind differently
+- imports your **Zerodha tradebook or holdings statement**, or syncs holdings through **Kite Connect**
+- **paper-trades** the short-term trades so you can see whether they're worth taking
+- builds an HTML **dashboard** and **backtests** the trade rules
 - sends everything to **Telegram** each evening via GitHub Actions
 
-> Not investment advice, and not SEBI-registered. The picks come from fixed rules.
-> Paper-trade and backtest them before you put money behind them.
+> Not investment advice, and not SEBI-registered. The ideas come from fixed rules.
+> Do your own research, and paper-trade the short-term rules before you put money behind them.
 
 ## Quick start
 
@@ -21,46 +28,77 @@ cd stock-bot
 pip install -r requirements.txt
 cp config.example.toml config.toml   # set your capital and risk settings
 
-python -m nsebot scan                # today's top 5, with event warnings and news
+python -m nsebot core                # this week's long-term ideas
+python -m nsebot trades              # today's breakout trades (often none)
 python -m nsebot market              # Nifty trend, India VIX, FII/DII flows
+python -m nsebot daily               # everything above, plus your portfolio
 python -m nsebot --help              # every command
 ```
 
-## How stocks are picked
+## Long-term ideas (`core`, weekly)
 
-1. **Filters**: price above the 200-DMA, 50-DMA above the 200-DMA, 200-DMA rising, RSI 45–75,
-   not more than 15% above the 50-DMA, and ≥ ₹10 cr average daily turnover.
-2. **Score** (percentile ranks): 6-month momentum skipping the last month (30%), 3-month strength vs
-   Nifty (20%), closeness to the 52-week high (20%), volume trend (10%), low volatility (10%), MACD (10%).
-3. **Diversify**: at most 2 picks per sector. Optional `--fundamentals` adds PE / ROE / debt checks.
-4. **Risk plan**: stop = price − 2×ATR, target = price + 4×ATR. The size is set so that hitting the stop
-   costs about 1% of capital, with no position above 20%.
-5. **Checks on each pick**:
-   - **Events**: results or ex-dividend dates in the next 10 days, and whether the stock is in the
-     NSE F&O ban list.
-   - **News**: the latest Google News headlines, with red-flag words highlighted (fraud, SEBI order,
-     downgrade, resignation, pledge…). If `ANTHROPIC_API_KEY` is set, Claude writes a one-line
-     summary and tone for each pick.
-6. **Market mood**: the Nifty trend vs its 50/200-DMA, India VIX (calm / normal / nervous / fearful),
-   and the latest FII/DII cash-market flows.
+The default universe is the Nifty 500.
+
+1. **Price shortlist**: at least ₹5 cr average daily turnover, no more than 10% below the 200-DMA, and a
+   200-DMA that isn't falling. The best 100 by 12-month momentum go on to the fundamentals check.
+2. **Quality gate** (Yahoo fundamentals): ROE ≥ 15%, debt/equity ≤ 0.5 (banks and NBFCs exempt),
+   PE between 0 and 60, and earnings and revenue not shrinking. Stocks with no fundamentals data are skipped.
+3. **Score** (percentile ranks): quality 35% (ROE, margins), growth 25% (earnings, revenue),
+   value 20% (earnings yield) and momentum 20% (12-month trend). At most 2 ideas per sector.
+4. **Buy zone**: from the nearest support (the 50-DMA, or the 200-DMA when the price is under the 50-DMA)
+   up to 2% above today's price. Accumulate in parts rather than chasing.
+   A stock stretched more than 25% above its 200-DMA gets a warning.
+
+It runs once a week because fundamentals change slowly. Set `[core] weekday` to change the day.
+
+## Short-term trades (`trades`, daily)
+
+A trade needs **all** of these on the same day:
+
+- a close at a new **52-week high**, out of a quiet 30-day base (range ≤ 15%)
+- volume at least **2× the 50-day average**
+- the **top 10%** of the universe for 3-month strength against the Nifty
+- price above the 50-DMA, which is above the 200-DMA; turnover ≥ ₹10 cr; daily range (ATR) ≤ 4% of price
+- the **market** is in an uptrend (Nifty above its 50- and 200-DMA) and India VIX is 18 or lower
+
+Each trade comes with a stop 1.5×ATR below entry and a target 3× that risk above it (3:1).
+The size is set so that hitting the stop costs about 1% of capital, with no position above 20%.
+At most 2 a day. When the market filter is off, the message says why.
+
+Both kinds of idea get **event warnings** (results or ex-dividend in the next 10 days, the F&O ban list)
+and a **news check** (Google News headlines with red-flag words such as fraud, SEBI order or pledge).
+If `ANTHROPIC_API_KEY` is set, Claude writes a one-line summary.
 
 ## Portfolio
 
 Trades are kept in `portfolio.csv`, which git ignores. You can open and edit it in Excel.
 
 ```bash
-python -m nsebot buy INFY 20 1650 --stop 1560 --target 1850 --fees 25
+python -m nsebot buy INFY 20 1650 --fees 25                          # a core (long-term) holding
+python -m nsebot buy TATAPOWER 50 420 --kind trade --stop 400 --target 480
+python -m nsebot tag INFY trade   # or: tag INFY core
 python -m nsebot sell INFY 10 1800 --date 2026-12-10 --fees 20
 python -m nsebot levels INFY --stop 1700
 python -m nsebot portfolio        # holdings, P&L, XIRR, sector mix, alerts
 python -m nsebot tax --fy 2026    # STCG / LTCG / intraday for FY2026-27
-python -m nsebot track            # how past picks did
+python -m nsebot track            # how past trades and long-term ideas did
 ```
 
-**Alerts**: stop-loss or target hit, trailing stop (3×ATR off the high since you bought), a holding
-down 15% with no stop, a stock over 20% of the portfolio, or a sector over 40%. The 20% and 40%
-limits only apply once you hold 5 or more stocks (`min_holdings_for_weight_alerts`). Funds are
-left out of the stock-style alerts. Sectors come from the Nifty 500 list.
+Holdings are **core** unless you tag them `trade`. Older files with no `kind` column count as core.
+
+**Alerts on core holdings** (no trailing stops; a long-term holding is meant to ride out dips):
+- **REVIEW** when it has stayed below its 200-DMA for about 3 months, or is 30% or more below its 52-week high
+- **QUALITY** when, in the weekly fundamentals check, ROE drops below 10%, debt/equity rises above 1.5
+  (non-financials), or earnings fall 20% or more
+- **TAX**: a countdown when a profitable lot is within 30 days of turning long-term. In February and March,
+  how much long-term gain you can still book tax-free under the ₹1.25 lakh yearly exemption
+
+**Alerts on trades**: stop-loss or target hit, a trailing stop (3×ATR off the high since you bought),
+and a trade down 15% with no stop.
+
+**For both**: a stock over 20% of the portfolio or a sector over 40%. These limits only apply once you
+hold 5 or more stocks (`min_holdings_for_weight_alerts`). Funds are left out of the stock-style alerts.
+Sectors come from the Nifty 500 list.
 
 **Tax**: uses FIFO lots and a 12-month LTCG cut-off. STCG is 20% and LTCG 12.5% above ₹1.25 lakh,
 for equity and equity funds. Same-day trades are shown separately, because they're taxed as
@@ -128,15 +166,17 @@ the XIRR and `tax`.
 ## Paper trading
 
 ```bash
-python -m nsebot paper run    # exit open positions at stop/target, then buy today's picks
+python -m nsebot paper run    # exit open positions at stop/target, then take today's trades
 python -m nsebot paper show
 ```
+
+Only the short-term trades are paper-traded. Long-term ideas aren't, because they're meant to be held for years.
 
 - It starts with ₹5 lakh of pretend money (`[paper]` in config).
 - It charges about 0.1% per side for costs.
 - A price that gaps past the stop fills at the open.
 - `daily` runs paper trading automatically and records the account value in
-  `reports/paper_equity.csv` for the dashboard.
+  `reports/paper_trades_equity.csv` for the dashboard.
 
 ## Dashboard
 
@@ -146,33 +186,36 @@ python -m nsebot dashboard    # writes reports/dashboard.html
 
 It's a single file that works offline. It shows:
 
-- **Tiles**: portfolio value, P&L, XIRR, paper account and hit rate of past picks
-- **Charts**: allocation by sector, paper account vs Nifty, and the return of each past pick
-- **Tables**: holdings and past picks
+- **Tiles**: portfolio value, P&L, XIRR, paper account and hit rate of past trades
+- **Charts**: allocation by sector, paper account vs Nifty, and the return of each past trade and long-term idea
+- **Tables**: holdings (with their core/trade tag) and past ideas
 
 Hover over a chart for exact values. It follows your system's light or dark mode.
 
 ## Backtest
 
 ```bash
-python -m nsebot backtest --years 3 --hold 20
-python -m nsebot backtest --members nifty100_history.csv   # removes survivorship bias
-python -m nsebot backtest --no-exits                       # hold to the end of each period
+python -m nsebot backtest --years 5
+python -m nsebot backtest --members nifty500_history.csv   # removes survivorship bias
 ```
 
-- Each pick exits at its stop or target, whichever is hit first. If a bar touches both, the stop is
-  assumed.
-- The results include trade-level win rate, average win and loss, and how each trade exited.
+- It replays the **short-term trade rules** day by day, market filter included, and takes at most 2 new
+  trades a day and 5 open at once.
+- Each trade exits at its stop, its target or after 40 trading days. If a bar touches both, the stop is
+  assumed. Costs of about 0.25% a round trip are charged.
+- It reports trades per year, win rate, average result in R (multiples of the risk taken), exit types,
+  and an account curve risking 1% per trade against the Nifty.
+- The long-term screen isn't backtested, because that would need years of point-in-time fundamentals.
 - Without `--members`, only today's index members are tested. That leaves out stocks that were
-  dropped, so the results look better than reality.
-- The `--members` file has `symbol,from,to` columns, built from NSE's index change announcements.
+  dropped, so the results look better than reality. The `--members` file has `symbol,from,to` columns.
   Members with no Yahoo price data (usually delisted) are listed in the output.
 
 ## Daily automation (GitHub Actions + Telegram)
 
-`.github/workflows/stock-bot-daily.yml` runs at 4:15 pm IST on weekdays. Each run does the scan,
-paper trading and a portfolio review, sends a Telegram message, and builds the dashboard as a
-downloadable artifact. Paper trades and the picks log are kept between runs in the Actions cache.
+`.github/workflows/stock-bot-daily.yml` runs at 4:15 pm IST on weekdays. Each run checks for trades,
+adds the long-term ideas on the first run of the week, paper-trades the trades, reviews your
+portfolio, sends a Telegram message, and builds the dashboard as a downloadable artifact. Paper
+trades and the trade and idea logs are kept between runs in the Actions cache.
 
 1. Create a Telegram bot with @BotFather. Send it a message, then get your chat id from
    `https://api.telegram.org/bot<TOKEN>/getUpdates`.
@@ -180,6 +223,7 @@ downloadable artifact. Paper trades and the picks log are kept between runs in t
    - Required: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
    - Optional: `ANTHROPIC_API_KEY`, for Claude news summaries.
    - Optional: `PORTFOLIO_CSV`, the contents of your `portfolio.csv`, to include your holdings.
+     After a `tag` or a new buy, paste the updated file into the secret again.
 3. Scheduled runs only happen from the repository's default branch.
 
 To run it on your own machine instead, add a cron job:

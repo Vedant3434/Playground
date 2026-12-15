@@ -5,3 +5,4 @@ __pycache__/
 *.pyc
 .kite_token
 paper.csv
+paper_trades.csv
