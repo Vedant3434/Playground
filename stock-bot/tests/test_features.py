@@ -93,6 +93,7 @@ def test_kite_session_checksum_and_reconcile(tmp_path, monkeypatch):
 RSS_XML = b"""<?xml version="1.0"?><rss><channel>
 <item><title>Infosys wins large deal from European bank</title><pubDate>%s</pubDate><link>a</link></item>
 <item><title>SEBI order against promoter of XYZ; shares plunge</title><pubDate>%s</pubDate><link>b</link></item>
+<item><title>DLF Share Price, Stock Price Today - NSE/BSE Live - NDTV Profit</title><pubDate>%s</pubDate><link>q</link></item>
 <item><title>Very old story</title><pubDate>Mon, 01 Jan 2024 10:00:00 GMT</pubDate><link>c</link></item>
 </channel></rss>"""
 
@@ -101,7 +102,7 @@ def test_news_parsing_and_flags(monkeypatch):
     now = dt.datetime.now(dt.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT").encode()
 
     class R:
-        content = RSS_XML % (now, now)
+        content = RSS_XML % (now, now, now)
 
         def raise_for_status(self):
             pass
@@ -109,7 +110,7 @@ def test_news_parsing_and_flags(monkeypatch):
     monkeypatch.setattr(news.requests, "get", lambda *a, **k: R())
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     out = news.news_for(["INFY"])["INFY"]
-    assert len(out["headlines"]) == 2  # old story filtered out
+    assert len(out["headlines"]) == 2  # quote page and old story filtered out
     assert out["flags"] == ["SEBI order against promoter of XYZ; shares plunge"]
     assert out["summary"] is None      # no key -> no Claude call
 

@@ -63,6 +63,8 @@ def run_daily_scan(cfg) -> dict:
                 p.news.append(n["summary"])
             elif n["headlines"]:
                 p.news.append(n["headlines"][0]["title"])
+            else:
+                p.news.append("no notable headlines in the last 7 days")
             p.warnings += [f"bad-news keyword: {t}" for t in n["flags"][:2]]
 
     flows = flows_line(fii_dii()) if cfg["market"]["fii_dii"] else None

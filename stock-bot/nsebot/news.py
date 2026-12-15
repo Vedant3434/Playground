@@ -24,6 +24,18 @@ RED_FLAGS = re.compile(
     re.IGNORECASE)
 
 
+# Quote and price-chart pages that Google News lists as "news" but carry none.
+QUOTE_PAGE = re.compile(
+    r"(share price,|stock price,|stock price & chart|price today\s*-|live nse|nse/bse live|"
+    r"share price\s*-\s*live|stock forecast|analyst predictions|stock quote|"
+    r"share price history|price chart|share price target|stock price live)",
+    re.IGNORECASE)
+
+
+def is_quote_page(title: str) -> bool:
+    return bool(QUOTE_PAGE.search(title))
+
+
 def fetch_headlines(symbol: str, days: int = 7, limit: int = 6) -> list[dict]:
     q = urllib.parse.quote(f'"{symbol}" share OR stock NSE when:{days}d')
     try:
@@ -41,7 +53,7 @@ def fetch_headlines(symbol: str, days: int = 7, limit: int = 6) -> list[dict]:
             when = email.utils.parsedate_to_datetime(item.findtext("pubDate") or "")
         except (TypeError, ValueError):
             when = None
-        if title and (when is None or when >= cutoff):
+        if title and not is_quote_page(title) and (when is None or when >= cutoff):
             out.append({"title": title, "date": when.date() if when else None,
                         "link": item.findtext("link") or ""})
         if len(out) >= limit:
