@@ -245,3 +245,73 @@ def test_cli_new_commands(tmp_path, monkeypatch, capsys):
     assert (tmp_path / "reports" / "dashboard.html").exists()
     assert cli.main(["backtest", "--years", "1", "--hold", "40"]) == 0
     assert "trades:" in capsys.readouterr().out
+
+
+def _holdings_xlsx(path, as_on, equity, funds):
+    """A workbook laid out like a Zerodha Console holdings export (made-up data)."""
+    from openpyxl import Workbook
+    wb = Workbook()
+    eq = wb.active
+    eq.title = "Equity"
+    eq["B7"], eq["C7"] = "Client ID", "XX0000"
+    eq["B11"] = f"Equity Holdings Statement as on {as_on}"
+    eq.append([])
+    hdr = ["Symbol", "ISIN", "Sector", "Quantity Available", "Quantity Discrepant",
+           "Quantity Long Term", "Quantity Pledged (Margin)", "Quantity Pledged (Loan)",
+           "Average Price", "Previous Closing Price", "Unrealized P&L", "Unrealized P&L Pct."]
+    for col, h in enumerate(hdr, start=2):
+        eq.cell(row=23, column=col, value=h)
+    for i, row in enumerate(equity):
+        for col, v in enumerate(row, start=2):
+            eq.cell(row=24 + i, column=col, value=v)
+    mf = wb.create_sheet("Mutual Funds")
+    mf["B11"] = f"Mutual Funds Holdings Statement as on {as_on}"
+    mhdr = ["Symbol", "ISIN", "Instrument Type", "Quantity Available", "Quantity Discrepant",
+            "Quantity Pledged (Margin)", "Quantity Pledged (Loan)", "Average Price",
+            "Previous Closing Price", "Unrealized P&L", "Unrealized P&L Pct."]
+    for col, h in enumerate(mhdr, start=2):
+        mf.cell(row=23, column=col, value=h)
+    for i, row in enumerate(funds):
+        for col, v in enumerate(row, start=2):
+            mf.cell(row=24 + i, column=col, value=v)
+    wb.create_sheet("Combined")["B11"] = "Combined Holdings Statement"
+    wb.save(path)
+
+
+def test_holdings_statement_import_and_update(tmp_path):
+    f1 = tmp_path / "h1.xlsx"
+    _holdings_xlsx(f1, "2026-12-15",
+                   [["AAA", "INE000", "IT", 10, 0, 4, 0, 0, 100, 120, 200, 20],
+                    ["BBB", "INE001", "ENERGY", 5, 0, 0, 0, 0, 50, 45, -25, -10]],
+                   [["SOME FUND - DIRECT PLAN", "INF999", "Equity", 12.5, 0, 0, 0, 40, 44, 50, 10]])
+    pf = Portfolio(tmp_path / "p.csv")
+    seen = []
+    res = zerodha.import_holdings(pf, f1, resolver=lambda isin, name: seen.append(name) or "123456")
+    assert res["date"] == dt.date(2026, 12, 15) and not res["errors"]
+    assert seen == ["SOME FUND - DIRECT PLAN"]
+    assert pf.open_qty("AAA") == 10 and pf.open_qty("BBB") == 5 and pf.open_qty("MF123456") == 12.5
+    lots = pf.replay()[0]["AAA"]
+    assert sorted(lot.date for lot in lots) == [dt.date(2025, 12, 14), dt.date(2026, 12, 15)]
+    assert sum(lot.qty for lot in lots if lot.date.year == 2025) == 4  # long-term shares
+    assert pf.xirr(1000.0) is None and not pf.dates_known()
+
+    # Same file again changes nothing; a newer statement adds only the differences.
+    assert zerodha.import_holdings(pf, f1, resolver=lambda *a: "123456")["changes"] == []
+    f2 = tmp_path / "h2.xlsx"
+    _holdings_xlsx(f2, "2027-01-10",
+                   [["AAA", "INE000", "IT", 15, 0, 4, 0, 0, 110, 130, 300, 18]],
+                   [["SOME FUND - DIRECT PLAN", "INF999", "Equity", 12.5, 0, 0, 0, 40, 46, 75, 15]])
+    res = zerodha.import_holdings(pf, f2, fund_codes={"INF999": "123456"},
+                                  resolver=lambda *a: pytest.fail("should use the given code"))
+    assert pf.open_qty("AAA") == 15
+    new = [t for t in pf.trades if t["date"] == "2027-01-10" and t["symbol"] == "AAA"]
+    assert float(new[0]["price"]) == pytest.approx((15 * 110 - 10 * 100) / 5)  # cost of new shares
+    assert res["not_in_file"] == ["BBB"]   # flagged, not sold automatically
+
+
+def test_holdings_statement_unresolved_fund(tmp_path):
+    f = tmp_path / "h.xlsx"
+    _holdings_xlsx(f, "2026-12-15", [["AAA", "INE000", "IT", 1, 0, 0, 0, 0, 100, 120, 20, 20]],
+                   [["SOME FUND", "INF999", "Equity", 1, 0, 0, 0, 40, 44, 4, 10]])
+    res = zerodha.import_holdings(Portfolio(tmp_path / "p.csv"), f, resolver=lambda *a: None)
+    assert "--mf-code INF999=<code>" in res["errors"][0]

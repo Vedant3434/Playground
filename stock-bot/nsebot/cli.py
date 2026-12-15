@@ -120,8 +120,9 @@ def _histories(symbols: list[str]) -> dict[str, pd.DataFrame]:
 def _fund_names(pf: Portfolio) -> dict[str, str]:
     names = {}
     for t in pf.trades:
-        if is_mf(t["symbol"]) and t["note"] and not t["note"].startswith("SIP"):
-            names.setdefault(t["symbol"], t["note"])
+        note = t["note"].removeprefix("zerodha-holdings: ")
+        if is_mf(t["symbol"]) and note and not note.startswith(("SIP", "zerodha-holdings")):
+            names.setdefault(t["symbol"], note)
     return names
 
 
@@ -144,6 +145,9 @@ def _portfolio_text(pf, cfg) -> str:
         x = pf.xirr(float(holdings["value"].sum()))
         if x is not None:
             text += f"\nXIRR (all trades, incl. sold): {x:+.1%} a year"
+        elif not pf.dates_known():
+            text += ("\nXIRR: not available, as some buy dates are unknown (imported from a "
+                     "holdings statement). Import your tradebook for exact dates.")
         if names:
             text += "\nFunds: " + "; ".join(f"{k} = {v}" for k, v in names.items())
     if alerts:
@@ -203,8 +207,22 @@ def cmd_track(args, cfg):
 # ---------------- Zerodha ----------------
 
 def cmd_import_zerodha(args, cfg):
-    from .zerodha import import_tradebook
+    from .zerodha import import_holdings, import_tradebook
     pf = _portfolio(args)
+    if str(args.file).lower().endswith((".xlsx", ".xls")):
+        codes = dict(x.split("=", 1) for x in args.mf_code)
+        res = import_holdings(pf, args.file, fund_codes=codes)
+        print(f"Holdings statement as on {res['date']} -> {pf.path}")
+        print("\n".join(f"  {c}" for c in res["changes"]) or "  already up to date")
+        for e in res["errors"]:
+            print(f"  ! {e}")
+        if res["not_in_file"]:
+            print(f"  Not in this statement (sold, or tracked elsewhere): "
+                  f"{', '.join(res['not_in_file'])}. Record sales with `sell` if needed.")
+        print("Buy dates aren't in a holdings statement: shares Zerodha marks long-term are "
+              "dated a year back, the rest on the statement date. Import the tradebook "
+              "for exact tax dates and XIRR.")
+        return
     res = import_tradebook(pf, args.file)
     print(f"Imported {res['added']} orders into {pf.path} "
           f"({res['skipped']} already there, {len(res['errors'])} problems)")
@@ -440,8 +458,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("track", help="how past picks have done").set_defaults(fn=cmd_track)
 
-    iz = sub.add_parser("import-zerodha", help="import a Zerodha Console tradebook CSV")
+    iz = sub.add_parser("import-zerodha",
+                        help="import a Zerodha tradebook (.csv) or holdings statement (.xlsx)")
     iz.add_argument("file")
+    iz.add_argument("--mf-code", action="append", default=[], metavar="ISIN=CODE",
+                    help="scheme code for a fund, if it can't be found automatically")
     iz.set_defaults(fn=cmd_import_zerodha)
 
     k = sub.add_parser("kite", help="Kite Connect: login, then sync holdings")

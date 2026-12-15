@@ -79,6 +79,22 @@ python -m nsebot import-zerodha tradebook.csv
 - Re-importing the same file or an overlapping range never adds duplicates.
 - If a sale has no matching buy, it's reported. Download a longer date range and import again.
 
+**Option 1b: holdings statement.** Go to console.zerodha.com → Portfolio → Holdings and
+download the .xlsx, then:
+
+```bash
+python -m nsebot import-zerodha holdings.xlsx
+```
+
+- Stocks and mutual funds are both imported. A fund's scheme code is looked up from its ISIN
+  automatically. If that fails, find the code with `mf search` and add
+  `--mf-code <ISIN>=<code>`.
+- The statement has no buy dates. Shares Zerodha marks as long-term are dated a year back and the
+  rest get the statement date, so the tax split is approximate and XIRR is switched off.
+  Import the tradebook if you need exact dates.
+- Importing a newer statement later adds only what changed. Stocks missing from the new statement
+  are listed for you to record as sales, rather than sold automatically.
+
 **Option 2: Kite Connect sync.** Create an app at developers.kite.trade, then:
 
 ```bash

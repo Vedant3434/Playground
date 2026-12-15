@@ -1,5 +1,6 @@
 yfinance>=0.2.40
 pandas>=2.0
+openpyxl>=3.1  # reads Zerodha .xlsx exports
 numpy>=1.24
 requests>=2.28
 anthropic>=1.0  # optional: Claude news summaries

@@ -176,3 +176,146 @@ def reconcile(pf: Portfolio, holdings: list[dict], apply: bool = False) -> list[
     if apply:
         pf.save()
     return lines
+
+
+# ---------------- Console holdings statement (.xlsx) ----------------
+
+HOLDINGS_NOTE = "zerodha-holdings"  # buy dates unknown: Console holdings carry none
+
+
+def _sheet_rows(df) -> tuple[dt.date | None, list[dict]]:
+    """Statement date and table rows of one sheet of a Console holdings export."""
+    as_on, header_at = None, None
+    for i, row in df.iterrows():
+        cells = [str(c).strip() for c in row if str(c) != "nan"]
+        for c in cells:
+            if "as on" in c.lower():
+                try:
+                    as_on = _date(c.lower().split("as on")[1])
+                except ValueError:
+                    pass
+        if "Symbol" in cells and "ISIN" in cells:
+            header_at = i
+            break
+    if header_at is None:
+        return as_on, []
+    header = [str(c).strip() for c in df.iloc[header_at]]
+    out = []
+    for _, row in df.iloc[header_at + 1:].iterrows():
+        r = {h: v for h, v in zip(header, row) if h != "nan"}
+        if str(r.get("Symbol", "nan")) == "nan":
+            continue
+        out.append(r)
+    return as_on, out
+
+
+def _num(v) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def read_holdings(path: str | Path) -> dict:
+    """Parse a Zerodha Console holdings export (Portfolio > Holdings > Download)."""
+    import pandas as pd
+
+    sheets = pd.read_excel(path, sheet_name=None, header=None)
+    result = {"date": None, "equity": [], "funds": []}
+    for name, df in sheets.items():
+        kind = name.strip().lower()
+        if kind not in ("equity", "mutual funds"):
+            continue  # "Combined" repeats the other two
+        as_on, rows = _sheet_rows(df)
+        result["date"] = result["date"] or as_on
+        for r in rows:
+            item = {"name": str(r["Symbol"]).strip(), "isin": str(r.get("ISIN", "")).strip(),
+                    "qty": _num(r.get("Quantity Available")) + _num(r.get("Quantity Discrepant"))
+                    + _num(r.get("Quantity Pledged (Margin)")) + _num(r.get("Quantity Pledged (Loan)")),
+                    "long_term": _num(r.get("Quantity Long Term")),
+                    "avg": _num(r.get("Average Price")),
+                    "close": _num(r.get("Previous Closing Price"))}
+            if item["qty"] > 0:
+                result["equity" if kind == "equity" else "funds"].append(item)
+    if not result["equity"] and not result["funds"]:
+        raise ValueError("no holdings found: is this a Zerodha Console holdings export?")
+    result["date"] = result["date"] or dt.date.today()
+    return result
+
+
+def resolve_fund_code(isin: str, name: str) -> str | None:
+    """AMFI scheme code for a fund ISIN, by searching api.mfapi.in by name."""
+    query = name.upper().replace("- DIRECT PLAN", "").replace("DIRECT PLAN", "").strip(" -")
+    try:
+        r = requests.get("https://api.mfapi.in/mf/search", params={"q": query}, timeout=15)
+        r.raise_for_status()
+        candidates = r.json()
+    except (requests.RequestException, ValueError):
+        return None
+    direct = "DIRECT" in name.upper()
+    candidates.sort(key=lambda c: ("direct" not in c["schemeName"].lower()) == direct)
+    for c in candidates[:25]:
+        try:
+            meta = requests.get(f"https://api.mfapi.in/mf/{c['schemeCode']}/latest",
+                                timeout=15).json().get("meta", {})
+        except (requests.RequestException, ValueError):
+            continue
+        if isin in (meta.get("isin_growth"), meta.get("isin_div_reinvestment")):
+            return str(c["schemeCode"])
+    return None
+
+
+def _sync_position(pf: Portfolio, sym: str, qty: float, avg: float, close: float,
+                   long_term: float, as_on: dt.date, label: str) -> str | None:
+    have = pf.open_qty(sym)
+    diff = qty - have
+    if abs(diff) < 1e-6:
+        return None
+    note = f"{HOLDINGS_NOTE}: {label}" if label else HOLDINGS_NOTE
+    if diff < 0:
+        pf.add("SELL", sym, -diff, close or avg, date=as_on, note=note, save=False)
+        return f"{sym}: sold {-diff:g} (now {qty:g})"
+    if have == 0:
+        # Long-term shares were held over a year: date them so; the rest as of the statement.
+        lt = min(long_term, qty)
+        if lt > 0:
+            pf.add("BUY", sym, lt, avg, date=as_on - dt.timedelta(days=366), note=note, save=False)
+        if qty - lt > 0:
+            pf.add("BUY", sym, qty - lt, avg, date=as_on, note=note, save=False)
+        return f"{sym}: added {qty:g} @ {avg:,.2f}"
+    lots, _ = pf.replay()
+    cost_held = sum(lot.qty * lot.cost for lot in lots.get(sym, []))
+    new_cost = (qty * avg - cost_held) / diff  # price of just the new shares
+    pf.add("BUY", sym, diff, new_cost if new_cost > 0 else avg, date=as_on, note=note, save=False)
+    return f"{sym}: bought {diff:g} more (now {qty:g})"
+
+
+def import_holdings(pf: Portfolio, path: str | Path, fund_codes: dict[str, str] | None = None,
+                    resolver=resolve_fund_code) -> dict:
+    """Bring the portfolio in line with a Console holdings statement. Re-importing a
+    newer statement adds only what changed. Buy dates are unknown, so shares in the
+    'long term' column are dated a year back and the rest on the statement date."""
+    h = read_holdings(path)
+    fund_codes = fund_codes or {}
+    changes, errors = [], []
+    in_file = set()
+    for e in h["equity"]:
+        sym = _symbol(e["name"])
+        in_file.add(sym)
+        if msg := _sync_position(pf, sym, e["qty"], e["avg"], e["close"], e["long_term"],
+                                 h["date"], ""):
+            changes.append(msg)
+    for f in h["funds"]:
+        code = fund_codes.get(f["isin"]) or resolver(f["isin"], f["name"])
+        if not code:
+            errors.append(f"{f['name']} ({f['isin']}): couldn't find its scheme code. Find it with "
+                          f"`mf search`, then re-run with --mf-code {f['isin']}=<code>")
+            continue
+        sym = f"MF{code}"
+        in_file.add(sym)
+        if msg := _sync_position(pf, sym, f["qty"], f["avg"], f["close"], 0, h["date"],
+                                 f["name"].title()[:60]):
+            changes.append(msg)
+    gone = [s for s in pf.symbols() if s not in in_file]
+    pf.save()
+    return {"date": h["date"], "changes": changes, "errors": errors, "not_in_file": gone}

@@ -225,7 +225,14 @@ class Portfolio:
             out.append((d, -(amt + fees) if t["side"] == "BUY" else amt - fees))
         return out
 
+    def dates_known(self) -> bool:
+        """False if any trade came from a holdings snapshot (buy date unknown)."""
+        return not any(t.get("note", "").startswith("zerodha-holdings") and t["side"] == "BUY"
+                       for t in self.trades)
+
     def xirr(self, current_value: float, today: dt.date | None = None) -> float | None:
+        if not self.dates_known():
+            return None
         return xirr(self.cash_flows() + [(today or dt.date.today(), current_value)])
 
     def tax_report(self, fy_start_year: int) -> dict:
