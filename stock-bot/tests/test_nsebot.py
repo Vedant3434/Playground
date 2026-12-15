@@ -126,6 +126,28 @@ def test_core_scan_quality_and_sector_cap(market, cfg):
     assert info["shortlist"] >= len(picks)
 
 
+def test_core_scan_caps_growth_and_flags_cyclicals(market, cfg):
+    sectors, hist, _ = market
+    sectors = dict(sectors, UP5="Oil Gas & Consumable Fuels")
+    base = {"pe": 25, "roe": 0.2, "de": 20, "earnings_growth": 0.2, "revenue_growth": 0.1,
+            "margin": 0.15}
+    special = {"UP1": dict(base, earnings_growth=116.0),           # tiny year-ago profit
+               "UP5": dict(base, pe=4, earnings_growth=2.0)}       # refiner at peak margins
+    fn = lambda syms: {s: special.get(s, base) for s in syms}
+    cfg["core"]["top_n"] = 20
+    cfg["core"]["max_per_sector"] = 20
+    picks = {p.symbol: p for p in longterm.run_core_scan(hist, sectors, cfg, fn)[0]}
+    assert "(low base)" in " ".join(picks["UP1"].reasons)
+    assert any("low base" in w for w in picks["UP1"].warnings)
+    assert any("cyclical" in w for w in picks["UP5"].warnings)
+    assert not any("cyclical" in w for w in picks["UP2"].warnings)
+    # +11600% counts the same as +100%: it can't outrank everything on growth alone
+    capped = dict(special, UP1=dict(base, earnings_growth=1.0))
+    same = {p.symbol: p.score for p in longterm.run_core_scan(
+        hist, sectors, cfg, lambda syms: {s: capped.get(s, base) for s in syms})[0]}
+    assert same["UP1"] == picks["UP1"].score
+
+
 def test_core_scan_rejects_missing_fundamentals(market, cfg):
     sectors, hist, _ = market
     picks, info = longterm.run_core_scan(hist, sectors, cfg, lambda syms: {})
@@ -254,6 +276,8 @@ def test_cli_end_to_end(tmp_path, monkeypatch, market, capsys):
     assert (tmp_path / "reports" / "core_log.csv").exists()
     assert cli.main(["daily"]) == 0
     assert "LONG-TERM" not in capsys.readouterr().out    # core ideas only once a week
+    assert cli.main(["daily", "--core"]) == 0
+    assert "LONG-TERM" in capsys.readouterr().out
     assert cli.main(["track"]) == 0
     out = capsys.readouterr().out
     assert "Short-term trades" in out and "Long-term ideas" in out

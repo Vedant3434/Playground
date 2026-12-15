@@ -33,6 +33,24 @@ class CorePick:
     news: list[str] = field(default_factory=list)
 
 
+# Scoring caps: growth off a tiny base and rock-bottom PEs would otherwise dominate the rank.
+MAX_GROWTH = 1.0            # count at most +100% earnings / revenue growth
+MAX_EARNINGS_YIELD = 1 / 8  # PE below 8 earns no extra value credit
+# Industries whose profits swing with commodity prices or the economy (NSE industry names).
+CYCLICAL = ("oil", "gas", "metal", "mining", "construction materials", "chemical",
+            "shipping", "sugar", "fertiliser", "fertilizer")
+
+
+def cheap_at_peak(sector: str, pe, earnings_growth) -> bool:
+    """A low PE in a cyclical business, or right after an earnings jump, often marks
+    peak profits rather than a bargain."""
+    if pe is None or pd.isna(pe) or pe <= 0:
+        return False
+    cyclical = any(c in sector.lower() for c in CYCLICAL)
+    jumped = earnings_growth is not None and pd.notna(earnings_growth) and earnings_growth > 0.5
+    return (cyclical and pe < 12) or (pe < 8 and jumped)
+
+
 def price_features(df: pd.DataFrame) -> dict | None:
     if len(df) < MIN_BARS:
         return None
@@ -100,18 +118,20 @@ def run_core_scan(histories: dict[str, pd.DataFrame], sectors: dict[str, str], c
         ok, _ = quality_ok(f, sectors.get(sym, "Unknown"), cfg)
         if ok:
             pe = f.get("pe")
+            eg, rg = f.get("earnings_growth"), f.get("revenue_growth")
             rows.append({**r.to_dict(), "symbol": sym, "roe": f.get("roe"),
-                         "margin": f.get("margin"),
-                         "earnings_growth": f.get("earnings_growth"),
-                         "revenue_growth": f.get("revenue_growth"), "pe": pe,
-                         "earnings_yield": 1 / pe if pe else np.nan})
+                         "margin": f.get("margin"), "earnings_growth": eg,
+                         "revenue_growth": rg, "pe": pe,
+                         "eg_score": min(eg, MAX_GROWTH) if eg is not None else np.nan,
+                         "rg_score": min(rg, MAX_GROWTH) if rg is not None else np.nan,
+                         "earnings_yield": min(1 / pe, MAX_EARNINGS_YIELD) if pe else np.nan})
     if not rows:
         return [], info
     t = pd.DataFrame(rows).set_index("symbol").apply(pd.to_numeric, errors="coerce")
     info["passed"] = len(t)
     w = k["weights"]
     parts = {"quality": score(t, {"roe": 0.6, "margin": 0.4}),
-             "growth": score(t, {"earnings_growth": 0.5, "revenue_growth": 0.5}),
+             "growth": score(t, {"eg_score": 0.5, "rg_score": 0.5}),
              "value": score(t, {"earnings_yield": 1.0}),
              "momentum": score(t, {"momentum_12m": 1.0})}
     t["score"] = sum(parts[n].fillna(50) * w[n] for n in w) / sum(w.values())
@@ -127,7 +147,8 @@ def run_core_scan(histories: dict[str, pd.DataFrame], sectors: dict[str, str], c
         if pd.notna(r.roe):
             reasons.append(f"ROE {r.roe:.0%}")
         if pd.notna(r.earnings_growth):
-            reasons.append(f"earnings {r.earnings_growth:+.0%} y/y")
+            reasons.append(f"earnings {r.earnings_growth:+.0%} y/y"
+                           + (" (low base)" if r.earnings_growth > MAX_GROWTH else ""))
         if pd.notna(r.revenue_growth):
             reasons.append(f"revenue {r.revenue_growth:+.0%}")
         if pd.notna(r.pe):
@@ -137,6 +158,12 @@ def run_core_scan(histories: dict[str, pd.DataFrame], sectors: dict[str, str], c
         missing = [n for n in ("roe", "earnings_growth", "pe") if pd.isna(r[n])]
         if missing:
             warnings.append(f"Yahoo has no {', '.join(missing)} data - check it yourself")
+        if pd.notna(r.earnings_growth) and r.earnings_growth > MAX_GROWTH:
+            warnings.append("earnings jump is off a low base - check profits are steady "
+                            "over several years, not one good quarter")
+        if cheap_at_peak(sec, r.pe, r.earnings_growth):
+            warnings.append(f"PE {r.pe:.0f} looks cheap, but in a cyclical business profits "
+                            "may be at a peak - check the last 5-10 years before buying")
         if r.close > r.dma200 * 1.25:
             warnings.append(f"{r.close / r.dma200 - 1:.0%} above its 200-DMA - "
                             "better to buy in parts or wait for a dip")

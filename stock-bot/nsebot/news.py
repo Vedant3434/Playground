@@ -36,8 +36,56 @@ def is_quote_page(title: str) -> bool:
     return bool(QUOTE_PAGE.search(title))
 
 
-def fetch_headlines(symbol: str, days: int = 7, limit: int = 6) -> list[dict]:
-    q = urllib.parse.quote(f'"{symbol}" share OR stock NSE when:{days}d')
+_SUFFIXES = {"limited", "ltd", "corporation", "corp", "company", "co", "india", "(india)",
+             "industries", "enterprises", "inc"}
+_LINKERS = {"of", "and", "&", "the"}
+# First words too common to identify a company on their own.
+_GENERIC = {"bank", "indian", "national", "state", "power", "great", "united", "global",
+            "capital", "finance", "financial", "general", "central", "southern", "northern",
+            "eastern", "western", "union", "new", "life", "housing", "steel", "petroleum",
+            "chennai", "mumbai", "bharat", "hindustan", "gujarat", "punjab", "oil", "the"}
+
+
+def short_name(name: str) -> str:
+    """'Great Eastern Shipping Company Limited' -> 'Great Eastern Shipping'.
+    Only trailing words are dropped, so 'Bank of India' stays whole."""
+    words = name.replace(".", "").split()
+    while len(words) > 1 and words[-1].lower() in _SUFFIXES and \
+            not (words[-1].lower() == "india" and words[-2].lower() in _LINKERS):
+        words.pop()
+    return " ".join(words)
+
+
+def name_patterns(symbol: str, name: str | None) -> list[str]:
+    """Phrases that show a headline is about this company."""
+    pats = [symbol.lower()]
+    if not name:
+        return pats
+    words = short_name(name).split()
+    if not words:
+        return pats
+    n = 2
+    while n < len(words) and words[n - 1].lower() in _LINKERS:
+        n += 1                                   # "Bank of Maharashtra", not "Bank of"
+    pats.append(" ".join(words[:n]).lower())
+    if len(words[0]) >= 5 and words[0].lower() not in _GENERIC:
+        pats.append(words[0].lower())            # "Sterlite" alone is distinctive
+    return pats
+
+
+def is_about(title: str, patterns: list[str]) -> bool:
+    t = title.lower()
+    return any(re.search(rf"(?<![a-z0-9]){re.escape(p)}(?![a-z0-9])", t) for p in patterns)
+
+
+def fetch_headlines(symbol: str, days: int = 7, limit: int = 6,
+                    name: str | None = None) -> list[dict]:
+    """Headlines from the last `days` days. With a company name, the search uses it too,
+    and headlines that mention neither the name nor the symbol are dropped."""
+    short = short_name(name) if name else ""
+    who = f'("{short}" OR "{symbol}")' if short else f'"{symbol}"'
+    q = urllib.parse.quote(f'{who} share OR stock NSE when:{days}d')
+    patterns = name_patterns(symbol, name) if name else None
     try:
         r = requests.get(RSS.format(q=q), timeout=15, headers={"User-Agent": "Mozilla/5.0"})
         r.raise_for_status()
@@ -53,7 +101,8 @@ def fetch_headlines(symbol: str, days: int = 7, limit: int = 6) -> list[dict]:
             when = email.utils.parsedate_to_datetime(item.findtext("pubDate") or "")
         except (TypeError, ValueError):
             when = None
-        if title and not is_quote_page(title) and (when is None or when >= cutoff):
+        if (title and not is_quote_page(title) and (when is None or when >= cutoff)
+                and (patterns is None or is_about(title.rsplit(" - ", 1)[0], patterns))):
             out.append({"title": title, "date": when.date() if when else None,
                         "link": item.findtext("link") or ""})
         if len(out) >= limit:
@@ -116,7 +165,8 @@ def summarise_with_claude(news: dict[str, list[dict]]) -> dict[str, str]:
 
 def news_for(symbols: list[str], use_claude: bool = True) -> dict[str, dict]:
     """{symbol: {'headlines': [...], 'flags': [...], 'summary': str|None}}"""
-    news = {s: fetch_headlines(s) for s in symbols}
+    from .universe import company_name
+    news = {s: fetch_headlines(s, name=company_name(s)) for s in symbols}
     summaries = summarise_with_claude(news) if use_claude else {}
     return {s: {"headlines": h, "flags": red_flags(h), "summary": summaries.get(s)}
             for s, h in news.items()}

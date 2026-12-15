@@ -49,7 +49,13 @@ The default universe is the Nifty 500.
    up to 2% above today's price. Accumulate in parts rather than chasing.
    A stock stretched more than 25% above its 200-DMA gets a warning.
 
-It runs once a week because fundamentals change slowly. Set `[core] weekday` to change the day.
+5. **Sanity checks**: growth above +100% counts as +100% in the score and is marked "low base"
+   (a jump from a tiny year-ago profit). A PE below 8 earns no extra value credit. A low PE in a
+   cyclical business (oil and gas, metals, chemicals, shipping…), or straight after an earnings jump,
+   gets a warning that profits may be at a peak.
+
+It runs once a week because fundamentals change slowly. Set `[core] weekday` to change the day,
+or run `daily --core` (or tick "core" when running the workflow by hand) to get them again.
 
 ## Short-term trades (`trades`, daily)
 
@@ -67,6 +73,7 @@ At most 2 a day. When the market filter is off, the message says why.
 
 Both kinds of idea get **event warnings** (results or ex-dividend in the next 10 days, the F&O ban list)
 and a **news check** (Google News headlines with red-flag words such as fraud, SEBI order or pledge).
+Headlines that don't mention the company's name or symbol are dropped.
 If `ANTHROPIC_API_KEY` is set, Claude writes a one-line summary.
 
 ## Portfolio

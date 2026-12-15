@@ -112,6 +112,35 @@ def test_news_parsing_and_flags(monkeypatch):
     assert out["summary"] is None      # no key -> no Claude call
 
 
+def test_news_keeps_only_headlines_about_the_company(monkeypatch):
+    from nsebot import universe
+    universe._parse_csv("Company Name,Industry,Symbol\nTD Power Systems Ltd.,Capital Goods,TDPOWERSYS\n")
+    now = dt.datetime.now(dt.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
+    items = "".join(f"<item><title>{t}</title><pubDate>{now}</pubDate></item>" for t in (
+        "Cupid joins the F&amp;O segment - Kotak Neo",
+        "TD Power Systems bags Rs 300 cr order - ET",
+        "Stocks to watch: TDPOWERSYS, others - Mint"))
+    seen = {}
+
+    class R:
+        content = f"<rss><channel>{items}</channel></rss>".encode()
+
+        def raise_for_status(self):
+            pass
+
+    def get(url, **k):
+        seen["url"] = url
+        return R()
+
+    monkeypatch.setattr(news.requests, "get", get)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    titles = [h["title"] for h in news.news_for(["TDPOWERSYS"])["TDPOWERSYS"]["headlines"]]
+    assert titles == ["TD Power Systems bags Rs 300 cr order - ET",
+                      "Stocks to watch: TDPOWERSYS, others - Mint"]
+    assert "TD%20Power%20Systems" in seen["url"]
+    assert news.short_name("Bank of India") == "Bank of India"
+
+
 def test_events_and_market_lines():
     ban = "Securities in Ban For Trade Date 15-DEC-2026:\n1,RBLBANK\n2,M&M\n"
     banned = events.parse_ban_csv(ban)

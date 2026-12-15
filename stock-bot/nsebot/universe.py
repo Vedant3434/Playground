@@ -70,6 +70,14 @@ def to_yahoo(symbol: str) -> str:
     return symbol if symbol.startswith("^") or "." in symbol else f"{symbol}.NS"
 
 
+_NAMES: dict[str, str] = {}
+
+
+def company_name(symbol: str) -> str | None:
+    """Company name from the last NSE list loaded (None if unknown)."""
+    return _NAMES.get(symbol.upper())
+
+
 def _parse_csv(text: str) -> dict[str, str]:
     rows = csv.DictReader(io.StringIO(text))
     out = {}
@@ -78,6 +86,8 @@ def _parse_csv(text: str) -> dict[str, str]:
         sym = r.get("symbol")
         if sym:
             out[sym.upper()] = r.get("industry") or r.get("sector") or "Unknown"
+            if r.get("company name"):
+                _NAMES[sym.upper()] = r["company name"]
     return out
 
 

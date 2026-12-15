@@ -503,7 +503,7 @@ def cmd_daily(args, cfg):
     trades = run_trades(m, cfg)
     parts.append(trades["text"])
     funds = None
-    if core_due(cfg):
+    if args.core or core_due(cfg):
         funds = _FundCache()
         parts.append(run_core(m, cfg, funds)["text"])
     if cfg["paper"]["enabled"]:
@@ -637,6 +637,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     d = sub.add_parser("daily", help="mood + trades + weekly core ideas + portfolio")
     d.add_argument("--notify", action="store_true")
+    d.add_argument("--core", action="store_true",
+                   help="include long-term ideas even if this week's were already sent")
     d.set_defaults(fn=cmd_daily)
     return p
 
