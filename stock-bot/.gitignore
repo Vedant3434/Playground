@@ -3,3 +3,5 @@ reports/
 portfolio.csv
 __pycache__/
 *.pyc
+.kite_token
+paper.csv

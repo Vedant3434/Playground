@@ -1,0 +1,246 @@
+import datetime as dt
+import hashlib
+
+import pandas as pd
+import pytest
+
+from nsebot import cli, data, events, funds, market, news, paper, zerodha
+from nsebot.backtest import backtest
+from nsebot.config import load_config
+from nsebot.dashboard import build
+from nsebot.portfolio import Portfolio, xirr
+from nsebot.screener import Pick
+
+from test_nsebot import make_ohlcv
+
+TRADEBOOK = """symbol,isin,trade_date,exchange,segment,series,trade_type,auction,quantity,price,trade_id,order_id,order_execution_time
+INFY,INE009A01021,2025-01-10,NSE,EQ,EQ,buy,false,6,1500,1,O1,2025-01-10T10:00:00
+INFY,INE009A01021,2025-01-10,NSE,EQ,EQ,buy,false,4,1510,2,O1,2025-01-10T10:00:01
+TCS,INE467B01029,2026-02-03,NSE,EQ,EQ,buy,false,5,4000,3,O2,2026-02-03T11:00:00
+TCS,INE467B01029,2026-02-03,NSE,EQ,EQ,sell,false,5,4050,4,O3,2026-02-03T14:00:00
+INFY,INE009A01021,2026-03-01,NSE,EQ,EQ,sell,false,4,1800,5,O4,2026-03-01T10:00:00
+NIFTY26MARFUT,,2026-03-01,NFO,FO,,buy,false,75,22000,6,O5,2026-03-01T10:00:00
+WIPRO,INE075A01022,2026-03-02,NSE,EQ,EQ,sell,false,10,300,7,O6,2026-03-02T10:00:00
+"""
+
+
+@pytest.fixture
+def cfg():
+    c = load_config("nope.toml")
+    c["scan"]["rsi_max"] = 100
+    c["scan"]["max_ext_above_50dma"] = 1.0
+    return c
+
+
+def test_tradebook_import_merges_fills_and_is_idempotent(tmp_path):
+    f = tmp_path / "tb.csv"
+    f.write_text(TRADEBOOK)
+    pf = Portfolio(tmp_path / "p.csv")
+    res = zerodha.import_tradebook(pf, f)
+    assert res["added"] == 4                      # O1 (2 fills), O2, O3, O4; F&O skipped
+    assert len(res["errors"]) == 1 and "WIPRO" in res["errors"][0]  # sold without a buy
+    assert pf.open_qty("INFY") == 6
+    infy_buy = next(t for t in pf.trades if t["note"] == "zerodha:O1")
+    assert float(infy_buy["price"]) == pytest.approx(1504)
+    again = zerodha.import_tradebook(Portfolio(tmp_path / "p.csv"), f)
+    assert again["added"] == 0 and again["skipped"] == 4
+    rep = Portfolio(tmp_path / "p.csv").tax_report(2025)
+    assert rep["intraday"] == pytest.approx(250)  # TCS same-day round trip
+    assert rep["stcg"] == 0 and rep["ltcg"] == pytest.approx(4 * (1800 - 1504))
+
+
+def test_tradebook_rejects_other_csv(tmp_path):
+    f = tmp_path / "x.csv"
+    f.write_text("a,b\n1,2\n")
+    with pytest.raises(ValueError, match="not a Zerodha tradebook"):
+        zerodha.read_tradebook(f)
+
+
+def test_kite_session_checksum_and_reconcile(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    sent = {}
+
+    class R:
+        status_code = 200
+
+        def json(self):
+            return {"status": "success", "data": {"access_token": "tok"}}
+
+    def fake_post(url, data, **kw):
+        sent.update(data)
+        return R()
+
+    monkeypatch.setattr(zerodha.requests, "post", fake_post)
+    k = zerodha.Kite(api_key="key", access_token=None)
+    assert k.create_session("req", api_secret="sec") == "tok"
+    assert sent["checksum"] == hashlib.sha256(b"keyreqsec").hexdigest()
+    assert zerodha.load_token() == "tok"
+
+    pf = Portfolio(tmp_path / "p.csv")
+    pf.add("BUY", "INFY", 10, 1500)
+    pf.add("BUY", "ITC", 5, 400)
+    holdings = [{"tradingsymbol": "INFY", "exchange": "NSE", "quantity": 12, "t1_quantity": 0,
+                 "average_price": 1550, "last_price": 1600},
+                {"tradingsymbol": "SBIN-BE", "exchange": "NSE", "quantity": 3, "t1_quantity": 2,
+                 "average_price": 800, "last_price": 820}]
+    lines = zerodha.reconcile(pf, holdings, apply=True)
+    assert len(lines) == 3
+    assert pf.open_qty("INFY") == 12 and pf.open_qty("SBIN") == 5
+    # sold outside the log: no sale price from Kite, so it's flagged, not guessed
+    assert pf.open_qty("ITC") == 5 and any("ITC" in x and "skipped" in x for x in lines)
+
+
+RSS_XML = b"""<?xml version="1.0"?><rss><channel>
+<item><title>Infosys wins large deal from European bank</title><pubDate>%s</pubDate><link>a</link></item>
+<item><title>SEBI order against promoter of XYZ; shares plunge</title><pubDate>%s</pubDate><link>b</link></item>
+<item><title>Very old story</title><pubDate>Mon, 01 Jan 2024 10:00:00 GMT</pubDate><link>c</link></item>
+</channel></rss>"""
+
+
+def test_news_parsing_and_flags(monkeypatch):
+    now = dt.datetime.now(dt.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT").encode()
+
+    class R:
+        content = RSS_XML % (now, now)
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(news.requests, "get", lambda *a, **k: R())
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    out = news.news_for(["INFY"])["INFY"]
+    assert len(out["headlines"]) == 2  # old story filtered out
+    assert out["flags"] == ["SEBI order against promoter of XYZ; shares plunge"]
+    assert out["summary"] is None      # no key -> no Claude call
+
+
+def test_events_and_market_lines():
+    ban = "Securities in Ban For Trade Date 15-DEC-2026:\n1,RBLBANK\n2,M&M\n"
+    banned = events.parse_ban_csv(ban)
+    assert banned == {"RBLBANK", "M&M"}
+    today = dt.date(2026, 12, 15)
+    ev = {"INFY": {"results": dt.date(2026, 12, 20), "ex_dividend": dt.date(2027, 3, 1)}}
+    w = events.event_warnings("INFY", ev, banned, today=today)
+    assert len(w) == 1 and "results due" in w[0]
+    assert "F&O ban" in events.event_warnings("M&M", {}, banned, today=today)[0]
+
+    vix = pd.DataFrame({"Close": [15.0] * 10 + [21.0]})
+    assert market.vix_line(vix) == "India VIX 21.0 (+40% in a week): nervous - use smaller positions"
+    rows = [{"category": "FII/FPI", "date": "15-Dec-2026", "netValue": "-1,234.5"},
+            {"category": "DII", "date": "15-Dec-2026", "netValue": "2000"}]
+    line = market.flows_line(rows)
+    assert "FII sold ₹1,234 cr" in line and "DII bought ₹2,000 cr" in line
+
+
+def test_xirr_known_value():
+    r = xirr([(dt.date(2025, 1, 1), -100), (dt.date(2026, 1, 1), 110)])
+    assert r == pytest.approx(0.10, abs=1e-4)
+    assert xirr([(dt.date(2025, 1, 1), -100)]) is None
+
+
+def test_sip_backfill_and_mf_in_holdings(tmp_path, cfg):
+    navs = pd.Series(100.0 + pd.RangeIndex(400) * 0.05,
+                     index=pd.bdate_range("2025-06-02", periods=400))
+    pf = Portfolio(tmp_path / "p.csv")
+    added = funds.record_sip(pf, "122639", 5000, 5, dt.date(2025, 7, 1),
+                             end=dt.date(2026, 1, 31), navs=navs, name="Test Fund")
+    assert len(added) == 7  # Jul..Jan
+    again = funds.record_sip(pf, "122639", 5000, 5, dt.date(2025, 7, 1),
+                             end=dt.date(2026, 1, 31), navs=navs, name="Test Fund")
+    assert again == []
+    hist = {"MF122639": pd.DataFrame({"Open": navs, "High": navs, "Low": navs,
+                                      "Close": navs, "Volume": 0})}
+    h = pf.holdings({"MF122639": float(navs.iloc[-1])}, {"MF122639": "Mutual Fund"})
+    assert h["invested"].iloc[0] == pytest.approx(35000, rel=1e-3)
+    assert pf.alerts(hist, {"MF122639": "Mutual Fund"}, cfg) == []  # no weight alerts on funds
+    assert pf.xirr(float(h["value"].sum()), today=dt.date(2026, 12, 15)) > 0
+
+
+def _pick(sym, close, stop, target, qty=10):
+    return Pick(sym, "IT", close, 80, stop, target, qty)
+
+
+def test_paper_exits_and_entries(tmp_path):
+    idx = pd.bdate_range("2026-12-01", periods=5)
+    bars = pd.DataFrame({"Open": [100, 101, 103, 104, 110], "High": [101, 102, 104, 111, 112],
+                         "Low": [99, 100, 102, 103, 109], "Close": [100, 101, 103, 110, 111],
+                         "Volume": 1}, index=idx)
+    pf = Portfolio(tmp_path / "paper.csv")
+    log = paper.run(pf, [_pick("AAA", 100, 95, 108)], {"AAA": bars}, 100000,
+                    today=dt.date(2026, 12, 1))
+    assert log[0].startswith("BOUGHT AAA")
+    log = paper.run(pf, [], {"AAA": bars}, 100000, today=dt.date(2026, 12, 5))
+    assert log[0].startswith("SOLD AAA") and "(target)" in log[0]
+    assert paper.cash(pf, 100000) > 100000
+    gap = pd.DataFrame({"Open": [90], "High": [91], "Low": [89], "Close": [90], "Volume": 1},
+                       index=[pd.Timestamp("2026-12-08")])
+    assert paper.first_exit(gap, 95, 108) == (dt.date(2026, 12, 8), 90.0, "stop (gap)")
+    row = paper.record_equity(pf, {"AAA": bars}, 100000, 24000, tmp_path / "eq.csv",
+                              today=dt.date(2026, 12, 5))
+    assert row["equity"] == row["cash"]
+
+
+def test_backtest_with_exits_and_members(cfg):
+    sectors = {f"UP{i}": f"S{i}" for i in range(6)}
+    hist = {s: make_ohlcv(0.0012, seed=i) for i, s in enumerate(sectors)}
+    bench = make_ohlcv(0.0004, seed=999, vol=0.008, start=20000)
+    late = str(bench.index[400].date())
+    members = [("UP0", pd.Timestamp("2000-01-01"), pd.Timestamp.max),
+               ("UP1", pd.Timestamp(late), pd.Timestamp.max),
+               ("GONE", pd.Timestamp("2000-01-01"), pd.Timestamp(late))]
+    res = backtest(hist, sectors, bench, cfg, hold_days=40, members=members)
+    first = res["periods"]["picks"].iloc[0]
+    assert "UP1" not in first and "UP2" not in first   # not members yet / never members
+    assert res["missing_members"] == ["GONE"]
+    assert res["trade_stats"]["trades"] > 0
+    assert set(res["trades"]["exit"].str.split(" ").str[0]) <= {"stop", "target", "time"}
+
+
+def test_dashboard_html():
+    holdings = pd.DataFrame([{"symbol": "INFY", "sector": "IT", "qty": 10, "avg_cost": 1500,
+                              "ltp": 1600, "invested": 15000, "value": 16000, "pnl": 1000,
+                              "pnl_pct": 1000 / 15000, "weight": 1.0}])
+    eq = pd.DataFrame({"date": ["2026-12-01", "2026-12-02", "2026-12-03"],
+                       "equity": [500000, 505000, 503000], "nifty": [24000, 24100, 23900]})
+    picks = pd.DataFrame([{"date": "2026-11-01", "symbol": "TCS", "entry": 4000,
+                           "exit_or_now": 4400, "ret": 0.1, "outcome": "target"},
+                          {"date": "2026-11-02", "symbol": "<b>X</b>", "entry": 100,
+                           "exit_or_now": 95, "ret": -0.05, "outcome": "stopped"}])
+    html = build(holdings, 0.12, eq, picks, 500000)
+    assert html.startswith("<!DOCTYPE html>") and html.count("<svg") == 3
+    assert "&lt;b&gt;X&lt;/b&gt;" in html and "<b>X</b>" not in html  # escaped
+    assert "prefers-color-scheme:dark" in html
+
+
+def test_cli_new_commands(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.toml").write_text(
+        "[scan]\nrsi_max = 100\nmax_ext_above_50dma = 1.0\n"
+        "[news]\nenabled = false\n[events]\nenabled = false\n"
+        "[market]\nvix = false\nfii_dii = false\n")
+    sectors = {f"UP{i}": f"S{i}" for i in range(6)} | {"INFY": "IT"}
+    allh = {s: make_ohlcv(0.0012, seed=i) for i, s in enumerate(sectors)}
+    allh["^NSEI"] = make_ohlcv(0.0004, seed=999, vol=0.008, start=20000)
+    monkeypatch.setattr(cli, "load_universe", lambda name: dict(sectors))
+    monkeypatch.setattr(data, "fetch_history",
+                        lambda syms, period="2y", use_cache=True: {s: allh[s] for s in syms if s in allh})
+    navs = pd.Series(50.0, index=pd.bdate_range("2025-01-01", "2026-12-15"))
+    monkeypatch.setattr(funds, "nav_history", lambda code: ("Test Fund Direct Growth", navs))
+
+    (tmp_path / "tb.csv").write_text(TRADEBOOK)
+    assert cli.main(["import-zerodha", "tb.csv"]) == 0
+    assert "Imported 4 orders" in capsys.readouterr().out
+    assert cli.main(["mf", "buy", "122639", "10000", "--date", "2026-01-05"]) == 0
+    assert cli.main(["mf", "sip", "122639", "2000", "--day", "5", "--from", "2026-02-01",
+                     "--to", "2026-06-30"]) == 0
+    assert cli.main(["portfolio"]) == 0
+    out = capsys.readouterr().out
+    assert "MF122639" in out and "XIRR" in out and "Test Fund" in out
+    assert cli.main(["daily"]) == 0
+    out = capsys.readouterr().out
+    assert "PAPER TRADING" in out and "BOUGHT" in out and "YOUR PORTFOLIO" in out
+    assert cli.main(["paper", "show"]) == 0
+    assert cli.main(["dashboard"]) == 0
+    assert (tmp_path / "reports" / "dashboard.html").exists()
+    assert cli.main(["backtest", "--years", "1", "--hold", "40"]) == 0
+    assert "trades:" in capsys.readouterr().out

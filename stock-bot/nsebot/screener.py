@@ -22,6 +22,8 @@ class Pick:
     target: float
     qty: int
     reasons: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    news: list[str] = field(default_factory=list)
 
 
 def compute_features(df: pd.DataFrame, bench_close: pd.Series | None) -> dict | None:
@@ -157,7 +159,7 @@ def run_scan(histories: dict[str, pd.DataFrame], sectors: dict[str, str],
     return picks, table
 
 
-def market_regime(bench_close: pd.Series | None) -> str:
+def market_regime(bench_close: pd.Series | None, extra: list[str | None] = ()) -> str:
     """One-line read of the Nifty trend, to warn when buying into a falling market."""
     if bench_close is None or len(bench_close) < 200:
         return "Nifty trend: unknown"
@@ -169,4 +171,4 @@ def market_regime(bench_close: pd.Series | None) -> str:
         state = "DOWNTREND (below 50 & 200 DMA) - consider smaller positions or cash"
     else:
         state = "MIXED - be selective"
-    return f"Nifty {last:,.0f}: {state}"
+    return "\n".join([f"Nifty {last:,.0f}: {state}", *[x for x in extra if x]])

@@ -31,6 +31,8 @@ def format_picks(picks: list[Pick], regime: str, scanned: int, passed: int,
                   f"Target {p.target:,.2f}",
                   f"   Size: {p.qty} shares ({inr(p.qty * p.close)})",
                   f"   Why: {', '.join(p.reasons)}"]
+        lines += [f"   Warning: {w}" for w in p.warnings]
+        lines += [f"   News: {n}" for n in p.news]
     lines += ["", DISCLAIMER]
     return "\n".join(lines)
 
@@ -70,3 +72,26 @@ def log_picks(picks: list[Pick], path: Path, date: dt.date | None = None) -> Non
             w.writerow(["date", "symbol", "price", "stop", "target", "score"])
         for p in picks:
             w.writerow([date, p.symbol, p.close, p.stop, p.target, p.score])
+
+
+def evaluate_picks(rows: list[dict], hist: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """Outcome of each logged pick: hit target, stopped out, or still open."""
+    out = []
+    for r in rows:
+        h = hist.get(r["symbol"])
+        if h is None or h.empty:
+            continue
+        entry, stop, target = float(r["price"]), float(r["stop"]), float(r["target"])
+        after = h[h.index > pd.Timestamp(r["date"])]
+        outcome, exit_px = "open", float(h["Close"].iloc[-1])
+        for low, high in zip(after["Low"], after["High"]):
+            if low <= stop:
+                outcome, exit_px = "stopped", stop
+                break
+            if high >= target:
+                outcome, exit_px = "target", target
+                break
+        out.append({"date": r["date"], "symbol": r["symbol"], "entry": entry,
+                    "exit_or_now": round(exit_px, 2), "ret": exit_px / entry - 1,
+                    "outcome": outcome})
+    return pd.DataFrame(out)

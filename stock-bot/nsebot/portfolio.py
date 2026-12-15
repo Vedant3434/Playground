@@ -18,6 +18,32 @@ STCG_RATE = 0.20
 LTCG_RATE = 0.125
 LTCG_EXEMPTION = 125000
 LTCG_MIN_DAYS = 365  # held more than 12 months
+MF_PREFIX = "MF"     # mutual funds are stored as MF<scheme code>, e.g. MF122639
+
+
+def is_mf(symbol: str) -> bool:
+    return symbol.startswith(MF_PREFIX) and symbol[len(MF_PREFIX):].isdigit()
+
+
+def xirr(flows: list[tuple[dt.date, float]]) -> float | None:
+    """Annualised return of dated cash flows (money out negative, money in positive)."""
+    if len(flows) < 2 or not (any(a < 0 for _, a in flows) and any(a > 0 for _, a in flows)):
+        return None
+    t0 = min(d for d, _ in flows)
+
+    def npv(r):
+        return sum(a / (1 + r) ** ((d - t0).days / 365.0) for d, a in flows)
+
+    lo, hi = -0.9999, 100.0
+    if npv(lo) * npv(hi) > 0:
+        return None
+    for _ in range(200):  # bisection: slow but never diverges
+        mid = (lo + hi) / 2
+        if npv(lo) * npv(mid) <= 0:
+            hi = mid
+        else:
+            lo = mid
+    return (lo + hi) / 2
 
 
 @dataclass
@@ -49,7 +75,7 @@ class Portfolio:
     def add(self, side: str, symbol: str, qty: float, price: float,
             date: dt.date | None = None, fees: float = 0.0,
             stop: float | None = None, target: float | None = None,
-            note: str = "") -> None:
+            note: str = "", save: bool = True) -> None:
         side, symbol = side.upper(), symbol.upper()
         if side not in ("BUY", "SELL"):
             raise ValueError("side must be BUY or SELL")
@@ -64,7 +90,8 @@ class Portfolio:
                             "qty": qty, "price": price, "fees": fees,
                             "stop": "" if stop is None else stop,
                             "target": "" if target is None else target, "note": note})
-        self.save()
+        if save:
+            self.save()
 
     def set_levels(self, symbol: str, stop: float | None, target: float | None) -> None:
         """Update stop/target on the latest buy of `symbol`."""
@@ -106,7 +133,8 @@ class Portfolio:
                     "symbol": sym, "buy_date": lot.date, "sell_date": d, "qty": take,
                     "cost": take * lot.cost, "proceeds": take * net_px,
                     "gain": take * (net_px - lot.cost), "days": held_days,
-                    "term": "LTCG" if held_days > LTCG_MIN_DAYS else "STCG"})
+                    "term": ("INTRADAY" if held_days == 0 else
+                             "LTCG" if held_days > LTCG_MIN_DAYS else "STCG")})
                 lot.qty -= take
                 remaining -= take
                 if lot.qty <= 1e-9:
@@ -167,6 +195,8 @@ class Portfolio:
             elif r.target is not None and r.ltp >= r.target:
                 out.append(f"TARGET HIT {r.symbol}: {r.ltp:.2f} >= target "
                            f"{r.target:.2f} - consider booking or trailing")
+            if is_mf(r.symbol):
+                continue  # funds are diversified; stop/weight rules don't apply
             hist = histories.get(r.symbol)
             if hist is not None and len(hist) > 20:
                 since = hist[hist.index.date >= r.first_buy]
@@ -180,11 +210,23 @@ class Portfolio:
             if r.weight > risk["max_position_weight"]:
                 out.append(f"{r.symbol} is {r.weight:.0%} of portfolio "
                            f"(limit {risk['max_position_weight']:.0%})")
-        for sec, w in h.groupby("sector")["weight"].sum().items():
+        stocks = h[~h["symbol"].map(is_mf)]
+        for sec, w in stocks.groupby("sector")["weight"].sum().items():
             if w > risk["max_sector_weight"]:
                 out.append(f"Sector {sec} is {w:.0%} of portfolio "
                            f"(limit {risk['max_sector_weight']:.0%})")
         return out
+
+    def cash_flows(self) -> list[tuple[dt.date, float]]:
+        out = []
+        for d, t in self._sorted():
+            amt = float(t["qty"]) * float(t["price"])
+            fees = _f(t["fees"]) or 0.0
+            out.append((d, -(amt + fees) if t["side"] == "BUY" else amt - fees))
+        return out
+
+    def xirr(self, current_value: float, today: dt.date | None = None) -> float | None:
+        return xirr(self.cash_flows() + [(today or dt.date.today(), current_value)])
 
     def tax_report(self, fy_start_year: int) -> dict:
         """Estimated capital-gains tax for FY fy_start_year-(fy_start_year+1)."""
@@ -197,6 +239,7 @@ class Portfolio:
         if st < 0:
             lt, st = lt + st, 0.0
         taxable_lt = max(lt - LTCG_EXEMPTION, 0.0)
+        intraday = sum(r["gain"] for r in rows if r["term"] == "INTRADAY")
         return {"fy": f"FY{fy_start_year}-{str(fy_start_year + 1)[-2:]}",
-                "sales": rows, "stcg": st, "ltcg": lt,
+                "sales": rows, "stcg": st, "ltcg": lt, "intraday": intraday,
                 "tax_estimate": STCG_RATE * max(st, 0) + LTCG_RATE * taxable_lt}

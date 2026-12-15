@@ -112,7 +112,9 @@ def test_cli_end_to_end(tmp_path, monkeypatch, market, capsys):
     sectors, hist, bench = market
     monkeypatch.chdir(tmp_path)
     (tmp_path / "config.toml").write_text(
-        "[scan]\nrsi_max = 100\nmax_ext_above_50dma = 1.0\n")
+        "[scan]\nrsi_max = 100\nmax_ext_above_50dma = 1.0\n"
+        "[news]\nenabled = false\n[events]\nenabled = false\n"
+        "[market]\nvix = false\nfii_dii = false\n")
     monkeypatch.setattr(cli, "load_universe", lambda name: dict(sectors))
     all_hist = {**hist, "^NSEI": bench}
     monkeypatch.setattr(data, "fetch_history",

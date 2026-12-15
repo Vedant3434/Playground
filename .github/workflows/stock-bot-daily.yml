@@ -19,18 +19,47 @@ jobs:
           cache: pip
           cache-dependency-path: stock-bot/requirements.txt
       - run: pip install -r requirements.txt
+
+      # Paper trades, the paper equity curve and the picks log live between runs in the
+      # Actions cache (each run saves a new entry; the newest one is restored next time).
+      - name: Restore bot state
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            stock-bot/paper.csv
+            stock-bot/reports/picks_log.csv
+            stock-bot/reports/paper_equity.csv
+          key: stock-bot-state-${{ github.run_id }}
+          restore-keys: stock-bot-state-
+
       - name: Restore portfolio from secret (optional)
         env:
           PORTFOLIO_CSV: ${{ secrets.PORTFOLIO_CSV }}
         run: |
           if [ -n "$PORTFOLIO_CSV" ]; then printf '%s\n' "$PORTFOLIO_CSV" > portfolio.csv; fi
-      - name: Scan and notify
+
+      - name: Scan, paper trade and notify
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: python -m nsebot daily --notify
+
+      - name: Build dashboard
+        run: python -m nsebot dashboard
+
+      - name: Save bot state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            stock-bot/paper.csv
+            stock-bot/reports/picks_log.csv
+            stock-bot/reports/paper_equity.csv
+          key: stock-bot-state-${{ github.run_id }}
+
       - uses: actions/upload-artifact@v4
         with:
-          name: scan-${{ github.run_id }}
+          name: report-${{ github.run_id }}
           path: stock-bot/reports/
           retention-days: 30

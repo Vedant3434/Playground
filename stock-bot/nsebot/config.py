@@ -32,6 +32,10 @@ DEFAULTS = {
         "max_position_weight": 0.20,
         "max_sector_weight": 0.40,
     },
+    "news": {"enabled": True, "claude": True},  # Claude needs ANTHROPIC_API_KEY
+    "events": {"enabled": True, "days": 10},
+    "market": {"vix": True, "fii_dii": True},
+    "paper": {"enabled": True, "file": "paper.csv", "capital": 500000},
 }
 
 
