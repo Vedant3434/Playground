@@ -1,0 +1,36 @@
+name: stock-bot daily scan
+
+on:
+  schedule:
+    - cron: "45 10 * * 1-5"   # 16:15 IST, Mon-Fri, after NSE close
+  workflow_dispatch:
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: stock-bot
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: stock-bot/requirements.txt
+      - run: pip install -r requirements.txt
+      - name: Restore portfolio from secret (optional)
+        env:
+          PORTFOLIO_CSV: ${{ secrets.PORTFOLIO_CSV }}
+        run: |
+          if [ -n "$PORTFOLIO_CSV" ]; then printf '%s\n' "$PORTFOLIO_CSV" > portfolio.csv; fi
+      - name: Scan and notify
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -m nsebot daily --notify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scan-${{ github.run_id }}
+          path: stock-bot/reports/
+          retention-days: 30

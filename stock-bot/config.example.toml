@@ -1,0 +1,29 @@
+# Copy to config.toml and edit. Anything left out uses the defaults in nsebot/config.py.
+
+[scan]
+universe = "nifty100"        # nifty50 | nifty100 | nifty200 | nifty500 | midcap150 | builtin | "file:watchlist.csv"
+top_n = 5
+max_per_sector = 2
+min_turnover_cr = 10         # skip illiquid stocks (avg daily traded value, ₹ crore)
+rsi_min = 45
+rsi_max = 75
+fundamentals = false         # true = also require PE <= max_pe, ROE >= min_roe, low debt
+max_pe = 80
+min_roe = 0.12
+
+[scan.weights]
+momentum_6m = 0.30
+rel_strength_3m = 0.20
+near_52w_high = 0.20
+volume_trend = 0.10
+low_volatility = 0.10
+macd = 0.10
+
+[risk]
+capital = 500000             # ₹ you trade with; drives position sizes
+risk_per_trade = 0.01        # max loss per idea if the stop hits (1% of capital)
+stop_atr = 2.0               # stop-loss = price - 2 x ATR
+target_atr = 4.0             # target    = price + 4 x ATR  (1:2 risk:reward)
+trail_atr = 3.0
+max_position_weight = 0.20
+max_sector_weight = 0.40
