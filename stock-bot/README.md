@@ -58,8 +58,9 @@ python -m nsebot track            # how past picks did
 ```
 
 **Alerts**: stop-loss or target hit, trailing stop (3×ATR off the high since you bought), a holding
-down 15% with no stop, a stock over 20% of the portfolio, or a sector over 40%. Funds are left out
-of the stock-style alerts.
+down 15% with no stop, a stock over 20% of the portfolio, or a sector over 40%. The 20% and 40%
+limits only apply once you hold 5 or more stocks (`min_holdings_for_weight_alerts`). Funds are
+left out of the stock-style alerts. Sectors come from the Nifty 500 list.
 
 **Tax**: uses FIFO lots and a 12-month LTCG cut-off. STCG is 20% and LTCG 12.5% above ₹1.25 lakh,
 for equity and equity funds. Same-day trades are shown separately, because they're taxed as

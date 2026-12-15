@@ -186,6 +186,9 @@ class Portfolio:
         out: list[str] = []
         if h.empty:
             return out
+        # Concentration limits mean little with only a few stocks, so wait for enough of them.
+        n_stocks = int((~h["symbol"].map(is_mf)).sum())
+        check_weights = n_stocks >= risk.get("min_holdings_for_weight_alerts", 5)
         for r in h.itertuples():
             if r.ltp is None or pd.isna(r.ltp):
                 out.append(f"{r.symbol}: no price data")
@@ -207,10 +210,10 @@ class Portfolio:
                                    f"{risk['trail_atr']:.0f} ATR off its high since buying")
             if r.stop is None and r.pnl_pct <= -0.15:
                 out.append(f"{r.symbol} down {r.pnl_pct:.0%} with no stop-loss set")
-            if r.weight > risk["max_position_weight"]:
+            if check_weights and r.weight > risk["max_position_weight"]:
                 out.append(f"{r.symbol} is {r.weight:.0%} of portfolio "
                            f"(limit {risk['max_position_weight']:.0%})")
-        stocks = h[~h["symbol"].map(is_mf)]
+        stocks = h[~h["symbol"].map(is_mf)] if check_weights else h.iloc[0:0]
         for sec, w in stocks.groupby("sector")["weight"].sum().items():
             if w > risk["max_sector_weight"]:
                 out.append(f"Sector {sec} is {w:.0%} of portfolio "

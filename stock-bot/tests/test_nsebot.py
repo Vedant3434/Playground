@@ -98,7 +98,9 @@ def test_portfolio_fifo_tax_and_alerts(tmp_path, cfg):
     hist = {"INFY": make_ohlcv(0.001, 3, start=1500), "TCS": make_ohlcv(0, 4, start=3000)}
     alerts = pf.alerts(hist, {"INFY": "IT", "TCS": "IT"}, cfg)
     assert any(a.startswith("STOP HIT TCS") for a in alerts)
-    assert any("Sector IT" in a for a in alerts)
+    assert not any("Sector IT" in a or "of portfolio" in a for a in alerts)  # only 2 stocks
+    cfg["risk"]["min_holdings_for_weight_alerts"] = 2
+    assert any("Sector IT" in a for a in pf.alerts(hist, {"INFY": "IT", "TCS": "IT"}, cfg))
 
 
 def test_backtest_runs(market, cfg):

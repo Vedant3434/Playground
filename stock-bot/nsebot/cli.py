@@ -102,8 +102,10 @@ def cmd_scan(args, cfg):
 # ---------------- portfolio ----------------
 
 def _sectors(cfg) -> dict[str, str]:
+    """Sector names for holdings: the Nifty 500 list covers most stocks people own."""
     sectors = load_universe("builtin")
-    sectors.update(load_universe(cfg["scan"]["universe"]))
+    for name in ("nifty500", cfg["scan"]["universe"]):
+        sectors.update(load_universe(name))
     return sectors
 
 

@@ -27,6 +27,7 @@ target_atr = 4.0             # target    = price + 4 x ATR  (1:2 risk:reward)
 trail_atr = 3.0
 max_position_weight = 0.20
 max_sector_weight = 0.40
+min_holdings_for_weight_alerts = 5   # weight limits only apply once you hold this many stocks
 
 [news]
 enabled = true               # Google News headlines + red-flag words for each pick

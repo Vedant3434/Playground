@@ -31,6 +31,7 @@ DEFAULTS = {
         "trail_atr": 3.0,             # trailing stop for holdings
         "max_position_weight": 0.20,
         "max_sector_weight": 0.40,
+        "min_holdings_for_weight_alerts": 5,  # weight limits apply from this many stocks
     },
     "news": {"enabled": True, "claude": True},  # Claude needs ANTHROPIC_API_KEY
     "events": {"enabled": True, "days": 10},
