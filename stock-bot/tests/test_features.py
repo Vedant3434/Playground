@@ -346,3 +346,45 @@ def test_holdings_statement_unresolved_fund(tmp_path):
                    [["SOME FUND", "INF999", "Equity", 1, 0, 0, 0, 40, 44, 4, 10]])
     res = zerodha.import_holdings(Portfolio(tmp_path / "p.csv"), f, resolver=lambda *a: None)
     assert "--mf-code INF999=<code>" in res["errors"][0]
+
+
+def test_telegram_bot_answers_owner_only(tmp_path, monkeypatch, cfg):
+    from nsebot import telegram_bot as tb
+    cfg["news"]["enabled"] = cfg["events"]["enabled"] = False
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    allh = {"BRK": make_breakout(), "^NSEI": steady_bench()}
+    monkeypatch.setattr(data, "fetch_history",
+                        lambda syms, period="2y", use_cache=True: {s: allh[s] for s in syms if s in allh})
+    monkeypatch.setattr(data, "fetch_fundamentals", _funds({"BRK"}))
+    pf = Portfolio(tmp_path / "p.csv")
+    pf.add("BUY", "BRK", 10, 100, date=dt.date(2026, 1, 5))
+    log = tmp_path / "core_log.csv"
+    log.write_text("date,symbol,price,stop,target,score\n2026-12-14,BRK,150,,,70\n")
+    calls, sent, dashboards = [], [], []
+    updates = [{"update_id": 7, "message": {"chat": {"id": 42}, "text": "/stock brk"}},
+               {"update_id": 8, "message": {"chat": {"id": 99}, "text": "/portfolio"}},
+               {"update_id": 9, "message": {"chat": {"id": 42}, "text": "BRK"}},
+               {"update_id": 10, "message": {"chat": {"id": 42}, "text": "/ideas"}},
+               {"update_id": 11, "message": {"chat": {"id": 42}, "text": "/stock NOPE"}},
+               {"update_id": 12, "message": {"chat": {"id": 42}, "text": "what's up?"}},
+               {"update_id": 13, "message": {"chat": {"id": 42}, "text": "/dashboard"}}]
+
+    def call(method, **params):
+        calls.append(params)
+        return {"result": updates if "offset" not in params else []}
+
+    monkeypatch.setattr(tb, "_call", call)
+    ctx = {"cfg": cfg, "pf": pf, "sectors": {"BRK": "Auto"}, "core_log": log,
+           "trades_log": tmp_path / "none.csv", "market_text": lambda: "m",
+           "portfolio_text": lambda: "p", "dashboard": lambda: dashboards.append(1)}
+    assert tb.poll(ctx, sent.append) == (6, 1)
+    assert calls[-1]["offset"] == 14                    # all confirmed, incl. the stranger's
+    stock = sent[0]
+    assert stock.startswith("BRK") and "Long-term quality check: PASSES" in stock
+    assert "breakout setup today" in stock and "You hold 10 (core)" in stock
+    assert sent[1] == stock                             # a bare symbol works too
+    assert "BRK: 150.00 then" in sent[2]
+    assert "Couldn't find NSE price data for NOPE" in sent[3]
+    assert sent[4].startswith("Sorry, I only understand commands")
+    assert dashboards == [1] and len(sent) == 5         # dashboard sends a file, no text
+    assert "p" not in [s for s in sent]                 # stranger got nothing

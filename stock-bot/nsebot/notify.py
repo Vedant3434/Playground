@@ -33,5 +33,22 @@ def send_telegram(text: str) -> bool:
     return ok
 
 
+def send_document(path, caption: str = "") -> bool:
+    """Send a file (e.g. the dashboard) to the Telegram chat."""
+    token, chat = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
+    if not token or not chat:
+        print("[notify] TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set; skipping",
+              file=sys.stderr)
+        return False
+    with open(path, "rb") as f:
+        r = requests.post(f"https://api.telegram.org/bot{token}/sendDocument",
+                          data={"chat_id": chat, "caption": caption},
+                          files={"document": (os.path.basename(str(path)), f, "text/html")},
+                          timeout=60)
+    if not r.ok:
+        print(f"[notify] Telegram error {r.status_code}: {r.text[:200]}", file=sys.stderr)
+    return r.ok
+
+
 def _esc(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")

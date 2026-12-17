@@ -221,7 +221,7 @@ python -m nsebot backtest --members nifty500_history.csv   # removes survivorshi
 
 `.github/workflows/stock-bot-daily.yml` runs at 4:15 pm IST on weekdays. Each run checks for trades,
 adds the long-term ideas on the first run of the week, paper-trades the trades, reviews your
-portfolio, sends a Telegram message, and builds the dashboard as a downloadable artifact. Paper
+portfolio and sends a Telegram message. Paper
 trades and the trade and idea logs are kept between runs in the Actions cache.
 
 1. Create a Telegram bot with @BotFather. Send it a message, then get your chat id from
@@ -232,6 +232,28 @@ trades and the trade and idea logs are kept between runs in the Actions cache.
    - Optional: `PORTFOLIO_CSV`, the contents of your `portfolio.csv`, to include your holdings.
      After a `tag` or a new buy, paste the updated file into the secret again.
 3. Scheduled runs only happen from the repository's default branch.
+
+### Ask the bot on Telegram
+
+`.github/workflows/stock-bot-telegram.yml` checks for messages you've sent the bot every 15 minutes
+and replies (GitHub can't keep a listener running, and its schedules often run late, so expect
+15–30 minutes). It only answers your `TELEGRAM_CHAT_ID`, and only reports data.
+
+| Send | Reply |
+|---|---|
+| `/stock TDPOWERSYS` (or just `TDPOWERSYS`) | price and trend, 52-week high, PE / ROE / debt / growth, the long-term quality check, today's breakout check, events, headlines, and your holding with its alerts |
+| `/portfolio` | holdings, P&L and alerts |
+| `/market` | Nifty trend, India VIX, FII/DII flows |
+| `/ideas` | this week's long-term ideas and how they've moved since |
+| `/trades` | the latest short-term trades |
+| `/dashboard` | the dashboard as an HTML file |
+| `/help` | the list |
+
+Run it by hand with `python -m nsebot bot`.
+
+**Privacy**: this repository is public, so its Actions logs are too. The workflows never print
+your report or the bot's replies to the log (`daily --quiet`), and the dashboard is sent to
+Telegram rather than uploaded as a public artifact.
 
 To run it on your own machine instead, add a cron job:
 `15 16 * * 1-5 cd /path/stock-bot && python -m nsebot daily --notify`

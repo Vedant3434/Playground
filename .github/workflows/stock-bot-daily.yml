@@ -49,10 +49,9 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: python -m nsebot daily --notify ${{ inputs.core && '--core' || '' }}
-
-      - name: Build dashboard
-        run: python -m nsebot dashboard
+        # --quiet: this repository is public, so its Actions logs are too. The report
+        # (with your holdings) goes only to Telegram, never into the log.
+        run: python -m nsebot daily --notify --quiet ${{ inputs.core && '--core' || '' }}
 
       - name: Save bot state
         if: always()
@@ -64,9 +63,3 @@ jobs:
             stock-bot/reports/core_log.csv
             stock-bot/reports/paper_trades_equity.csv
           key: stock-bot-state-${{ github.run_id }}
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: report-${{ github.run_id }}
-          path: stock-bot/reports/
-          retention-days: 30

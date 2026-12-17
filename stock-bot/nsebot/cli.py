@@ -374,12 +374,33 @@ def cmd_events(args, cfg):
             print(f"   ! {w}")
 
 
-def cmd_market(args, cfg):
+def market_text() -> str:
     from .market import VIX, fii_dii, flows_line, vix_line
     hist = data.fetch_history([BENCHMARK, VIX], period="2y")
     b = hist.get(BENCHMARK)
-    print(market_regime(b["Close"] if b is not None else None,
-                        [vix_line(hist.get(VIX)), flows_line(fii_dii())]))
+    return market_regime(b["Close"] if b is not None else None,
+                         [vix_line(hist.get(VIX)), flows_line(fii_dii())])
+
+
+def cmd_market(args, cfg):
+    print(market_text())
+
+
+def cmd_bot(args, cfg):
+    """Answer commands sent to the Telegram bot (run on a schedule)."""
+    from .notify import send_telegram
+    from .telegram_bot import poll
+    if not os.getenv("TELEGRAM_BOT_TOKEN") or not os.getenv("TELEGRAM_CHAT_ID"):
+        raise ValueError("set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID")
+    pf = _portfolio(args)
+    ctx = {"cfg": cfg, "pf": pf, "sectors": None, "core_log": CORE_LOG,
+           "trades_log": TRADES_LOG, "market_text": market_text,
+           "portfolio_text": lambda: "YOUR PORTFOLIO\n" + _portfolio_text(pf, cfg),
+           "dashboard": lambda: cmd_dashboard(argparse.Namespace(
+               portfolio=args.portfolio, notify=True), cfg)}
+    answered, ignored = poll(ctx, lambda text: send_telegram(finish(text)))
+    # Counts only: replies can hold portfolio details and CI logs may be public.
+    print(f"answered {answered} message(s), ignored {ignored}")
 
 
 # ---------------- mutual funds ----------------
@@ -459,6 +480,9 @@ def cmd_dashboard(args, cfg):
     out = REPORTS / "dashboard.html"
     out.write_text(build(holdings, x, equity, picks, cfg["paper"]["capital"]), encoding="utf-8")
     print(f"Dashboard written to {out.resolve()}")
+    if getattr(args, "notify", False):
+        from .notify import send_document
+        send_document(out, caption="Dashboard - open in your browser")
 
 
 def cmd_backtest(args, cfg):
@@ -517,7 +541,8 @@ def cmd_daily(args, cfg):
         parts.append("YOUR PORTFOLIO\n" + _portfolio_text(pf, cfg, fund_data))
     text = finish("\n\n".join(parts))
     _save_report("daily", text)
-    print(text)
+    if not args.quiet:
+        print(text)
     if args.notify:
         _notify(text)
 
@@ -628,7 +653,12 @@ def build_parser() -> argparse.ArgumentParser:
     psub.add_parser("show")
     pp.set_defaults(fn=cmd_paper)
 
-    sub.add_parser("dashboard", help="write reports/dashboard.html").set_defaults(fn=cmd_dashboard)
+    db = sub.add_parser("dashboard", help="write reports/dashboard.html")
+    db.add_argument("--notify", action="store_true", help="send it to Telegram as a file")
+    db.set_defaults(fn=cmd_dashboard)
+
+    bt = sub.add_parser("bot", help="answer commands sent to the Telegram bot")
+    bt.set_defaults(fn=cmd_bot)
 
     b = sub.add_parser("backtest", help="test the short-term trade rules on past data")
     b.add_argument("--years", type=int, default=5)
@@ -637,6 +667,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     d = sub.add_parser("daily", help="mood + trades + weekly core ideas + portfolio")
     d.add_argument("--notify", action="store_true")
+    d.add_argument("--quiet", action="store_true",
+                   help="don't print the report (for public CI logs); it's still saved")
     d.add_argument("--core", action="store_true",
                    help="include long-term ideas even if this week's were already sent")
     d.set_defaults(fn=cmd_daily)
