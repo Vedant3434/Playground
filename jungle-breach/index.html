@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Jungle Breach</title>
+<meta name="claude:search" content="A side-scrolling run-and-gun arcade game in the spirit of Contra. Run, jump, somersault and aim eight ways through three stages: a sunset jungle, a night foundry and an alien hive, each ending in a boss. Illustrated cartoon-style graphics, weapon pick-ups, keyboard, gamepad and touch controls.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Black+Ops+One&family=Saira+Condensed:wght@500;700&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="stage">
+  <div id="frame">
+    <canvas id="view" aria-label="Game screen"></canvas>
+    <div id="hud">
+      <div class="left"><b id="score">0</b><span><b id="lives">5</b> lives</span><span id="hp" aria-hidden="true"></span></div>
+      <div class="right"><b id="weapon">Rifle</b><button data-do="pause" aria-label="Pause"><i></i><i></i></button></div>
+    </div>
+    <div id="boss" hidden><span id="boss-name"></span><div><i id="boss-bar"></i></div></div>
+    <div id="banner"><b id="banner-a"></b><span id="banner-b"></span></div>
+
+    <section class="menu" id="title">
+      <h1>Jungle Breach</h1>
+      <p>Three stages. Three bosses. One very loud rifle.</p>
+      <div class="row"><button class="main" data-do="start">Start mission</button><button id="go-on" data-do="resume-run" hidden>Continue</button></div>
+      <div class="row pick" role="group" aria-label="Difficulty"><button data-do="easy">Recruit: 3 hits per life</button><button data-do="hard">Veteran: one hit</button></div>
+      <div class="row small"><button data-do="mute">Sound on</button><button data-do="auto">Auto-fire off</button><span>Best <b id="high">0</b></span></div>
+      <p class="keys"><kbd>Arrows</kbd> or <kbd>WASD</kbd> move and aim <kbd>K</kbd> or <kbd>Space</kbd> jump <kbd>J</kbd> or <kbd>X</kbd> fire <kbd>Shift</kbd> stand and aim <kbd>P</kbd> pause</p>
+      <p class="taps">Left pad moves and aims. Hold down to lie flat, and tap jump while flat to drop off a ledge.</p>
+    </section>
+    <section class="menu" id="pause" hidden>
+      <h2>Paused</h2>
+      <div class="row"><button class="main" data-do="resume">Resume</button><button data-do="quit">Quit to title</button></div>
+      <div class="row small"><button data-do="mute">Sound on</button><button data-do="auto">Auto-fire off</button></div>
+      <p>Down lies flat. Down plus jump drops off a ledge. Shoot the winged capsules for weapons.</p>
+    </section>
+    <section class="menu" id="clear" hidden><h2>Stage clear</h2><p>Score <b id="clear-score"></b></p><p id="clear-next"></p><div class="row"><button class="main" data-do="next">Move out</button></div></section>
+    <section class="menu" id="over" hidden><h2>Game over</h2><p>Score <b id="over-score"></b></p><div class="row"><button class="main" data-do="retry">Retry this stage</button><button data-do="quit">Quit to title</button></div></section>
+    <section class="menu" id="win" hidden><h2>Hive destroyed</h2><p>The jungle is quiet again. Final score <b id="win-score"></b></p><div class="row"><button class="main" data-do="quit">Back to title</button></div></section>
+  </div>
+</main>
+<div id="touch" aria-hidden="true"><div id="stick"><div id="knob"></div></div><div id="acts"><button id="t-fire" tabindex="-1">Fire</button><button id="t-jump" tabindex="-1">Jump</button></div></div>
+<script src="js/audio.js"></script>
+<script src="js/input.js"></script>
+<script src="js/levels.js"></script>
+<script src="js/art.js"></script>
+<script src="js/entities.js"></script>
+<script src="js/game.js"></script>
+</body>
+</html>
